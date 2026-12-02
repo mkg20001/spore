@@ -1,0 +1,67 @@
+{
+  description = "Spore — P2P music client for Freenet (Tauri 2)";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    flake-utils.url = "github:numtide/flake-utils";
+  };
+
+  outputs = { self, nixpkgs, flake-utils }:
+    flake-utils.lib.eachDefaultSystem (system:
+      let
+        pkgs = nixpkgs.legacyPackages.${system};
+
+        # Native libs Tauri links against on Linux (webkit/gtk/libsoup).
+        linuxLibs = with pkgs; [ webkitgtk_4_1 gtk3 libsoup_3 glib-networking openssl alsa-lib ];
+
+        spore = pkgs.rustPlatform.buildRustPackage (finalAttrs: {
+          pname = "spore";
+          version = "0.1.0";
+          src = self;
+
+          cargoRoot = "src-tauri";
+          buildAndTestSubdir = "src-tauri";
+          cargoLock.lockFile = ./src-tauri/Cargo.lock;
+
+          npmDeps = pkgs.fetchNpmDeps {
+            inherit (finalAttrs) src;
+            hash = "sha256-roGbNSu/+uLc6XoUQnxrRWEKE0GPRAVOBHV5XO3AOlA=";
+          };
+
+          nativeBuildInputs = with pkgs; [
+            cargo-tauri.hook
+            nodejs
+            npmHooks.npmConfigHook
+            pkg-config
+          ] ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.wrapGAppsHook3;
+
+          buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxLibs;
+
+          meta = {
+            description = "Sovereign P2P music streaming and sharing client for Freenet";
+            mainProgram = "spore";
+          };
+        });
+      in
+      {
+        packages.default = spore;
+
+        apps.default = flake-utils.lib.mkApp { drv = spore; };
+
+        devShells.default = pkgs.mkShell {
+          inputsFrom = [ spore ];
+          packages = with pkgs; [ cargo-tauri rust-analyzer clippy rustfmt ];
+          shellHook = ''
+            [ -d node_modules ] || npm ci
+          '';
+        };
+
+        # `nix run .#dev` → `cargo tauri dev` (vite + app with hot reload) inside the dev shell env.
+        apps.dev = {
+          type = "app";
+          program = toString (pkgs.writeShellScript "spore-dev" ''
+            exec ${pkgs.nix}/bin/nix develop "''${SPORE_FLAKE:-.}" --command sh -c '[ -d node_modules ] || npm ci; cargo tauri dev'
+          '');
+        };
+      });
+}
