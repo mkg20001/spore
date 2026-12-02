@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
-import { Search, ArrowDownUp, HardDrive, Radio, Shield } from 'lucide-react';
+import { Search, ArrowDownUp, HardDrive, Radio, Shield, Settings } from 'lucide-react';
+import { SettingsView } from './components/SettingsView';
 import { invoke } from '@tauri-apps/api/core';
 import { Track, SearchResult, TransferItem } from './types';
 import { SearchView } from './components/SearchView';
@@ -18,13 +19,12 @@ import {
   publishCatalogToFreenet,
   setStoredUsername,
 } from './lib/freenetP2p';
-import { getRtcBackend, setRtcBackend, webviewHasWebRtc, RtcBackend } from './lib/rtc';
 
 // Old location of the library; migrated once into the Rust-managed library.json.
 const LEGACY_SHARES_KEY = 'spore_shares_v1';
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<'search' | 'transfers' | 'shares' | 'radio'>('shares');
+  const [activeTab, setActiveTab] = useState<'search' | 'transfers' | 'shares' | 'radio' | 'settings'>('shares');
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
@@ -458,6 +458,19 @@ export function App() {
               </span>
             )}
           </button>
+
+          <button
+            onClick={() => setActiveTab('settings')}
+            title="Settings"
+            aria-label="Settings"
+            className={`p-1.5 rounded flex items-center transition-colors cursor-pointer ${
+              activeTab === 'settings'
+                ? 'bg-neutral-800 text-emerald-400 border border-neutral-700 shadow-inner'
+                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800/60'
+            }`}
+          >
+            <Settings className="w-4 h-4" />
+          </button>
         </nav>
 
         {/* Freenet Status & Identity */}
@@ -466,26 +479,6 @@ export function App() {
             <Radio className="w-3 h-3 text-emerald-400 animate-pulse" />
             <span className="text-[11px]">Freenet Node: <b className="text-emerald-400">127.0.0.1:7509</b></span>
           </div>
-          <label
-            className="flex items-center gap-1 text-[11px] text-neutral-400"
-            title="Which WebRTC implementation P2P transfers and radio use. Auto picks the webview's own when it has one, otherwise the built-in Rust one. Changing it reloads the app."
-          >
-            WebRTC:
-            <select
-              value={getRtcBackend()}
-              onChange={(e) => {
-                setRtcBackend(e.target.value as RtcBackend);
-                window.location.reload();
-              }}
-              className="bg-neutral-950 text-neutral-200 border border-neutral-800 rounded px-1 py-0.5 focus:outline-none"
-            >
-              <option value="auto">Auto ({webviewHasWebRtc() ? 'webview' : 'Rust'})</option>
-              <option value="webview" disabled={!webviewHasWebRtc()}>
-                Webview{webviewHasWebRtc() ? '' : ' (unavailable)'}
-              </option>
-              <option value="rust">Rust</option>
-            </select>
-          </label>
           <div className="flex items-center gap-1 text-[11px] text-neutral-400 bg-neutral-950 px-2 py-1 rounded border border-neutral-800">
             <Shield className="w-3 h-3 text-cyan-400 shrink-0" />
             <span>@</span>
@@ -505,6 +498,8 @@ export function App() {
 
       {/* Main Tab Viewport */}
       <main className="flex-1 overflow-y-auto relative flex flex-col">
+        {activeTab === 'settings' && <SettingsView />}
+
         {activeTab === 'search' && (
           <SearchView
             results={searchResults}
