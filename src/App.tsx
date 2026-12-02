@@ -33,6 +33,7 @@ export function App() {
   const [networkResults, setNetworkResults] = useState<SearchResult[]>([]);
   const [isSyncingNetwork, setIsSyncingNetwork] = useState(false);
   const [lastQuery, setLastQuery] = useState('');
+  const [searchFormat, setSearchFormat] = useState('ALL');
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [browsingUser, setBrowsingUser] = useState<string | null>(null);
   const [broadcastStream, setBroadcastStream] = useState<MediaStream | null>(null);
@@ -466,7 +467,10 @@ export function App() {
         {activeTab === 'search' && (
           <SearchView
             results={searchResults}
+            query={lastQuery}
             onSearch={handleSearch}
+            filterFormat={searchFormat}
+            onFilterFormatChange={setSearchFormat}
             onSyncNetwork={handleSyncNetwork}
             isSyncingNetwork={isSyncingNetwork}
             networkPeersCount={networkPeers.filter((p) => p.peer_id !== myPeerId).length}
