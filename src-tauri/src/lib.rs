@@ -112,10 +112,39 @@ fn get_freenet_proxy_ws_url(target_url: String) -> Result<String, String> {
     ws_proxy::get_proxy_ws_url(&target_url)
 }
 
+/// WebKitGTK ships with WebRTC switched off, so `RTCPeerConnection` doesn't exist and every
+/// P2P transfer and radio connection fails. The window is created (and starts loading) before
+/// `setup` runs, and WebKit decides which APIs a page gets at load time, so reload once after
+/// switching it on.
+#[cfg(target_os = "linux")]
+fn enable_webkitgtk_webrtc(webview: tauri::webview::PlatformWebview) {
+    use webkit2gtk::{SettingsExt, WebViewExt};
+    let view = webview.inner();
+    let Some(settings) = view.settings() else {
+        eprintln!("[spore] WebKitGTK settings unavailable; WebRTC stays disabled");
+        return;
+    };
+    if settings.enables_webrtc() && settings.enables_media_stream() {
+        return;
+    }
+    settings.set_enable_webrtc(true);
+    settings.set_enable_media_stream(true);
+    view.reload();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                window.with_webview(enable_webkitgtk_webrtc)?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = app;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             scan_music_folder,
             compute_file_hash,
