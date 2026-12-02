@@ -35,7 +35,11 @@
             nodejs
             npmHooks.npmConfigHook
             pkg-config
+            cmake # builds the bundled libopus (opus crate) for radio audio
           ] ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.wrapGAppsHook3;
+
+          # cmake is only for the opus crate's build script, not a cmake project.
+          dontUseCmakeConfigure = true;
 
           buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxLibs;
 
@@ -54,7 +58,7 @@
           inputsFrom = [ spore ];
           packages = with pkgs; [ cargo-tauri rust-analyzer clippy rustfmt ];
           shellHook = ''
-            [ -d node_modules ] || npm ci
+            [ ! -f package.json ] || [ -d node_modules ] || npm ci
           '';
         };
 
