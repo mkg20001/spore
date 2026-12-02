@@ -113,16 +113,35 @@ fn get_freenet_proxy_ws_url(target_url: String) -> Result<String, String> {
     ws_proxy::get_proxy_ws_url(&target_url)
 }
 
-/// WebKitGTK ships with WebRTC switched off, so `RTCPeerConnection` doesn't exist and every
-/// P2P transfer and radio connection fails. The window is created (and starts loading) before
-/// `setup` runs, and WebKit decides which APIs a page gets at load time, so reload once after
-/// switching it on.
+/// WebKitGTK setup for P2P and radio:
+/// - WebRTC: switched off by default, so `RTCPeerConnection` doesn't exist. (Many WebKitGTK builds
+///   also compile it out; then the Rust backend in rtc.rs takes over.) The window starts loading
+///   before `setup` runs and WebKit decides which APIs a page gets at load time, so reload once.
+/// - Microphone: wry only answers permission requests when given a handler, which Tauri doesn't
+///   do, so WebKit denies `getUserMedia`. Grant audio-only capture (radio mic/line-in) and device
+///   listing; camera and screen requests keep WebKit's default (deny).
 #[cfg(target_os = "linux")]
-fn enable_webkitgtk_webrtc(webview: tauri::webview::PlatformWebview) {
-    use webkit2gtk::{SettingsExt, WebViewExt};
+fn configure_webkitgtk_media(webview: tauri::webview::PlatformWebview) {
+    use webkit2gtk::glib::prelude::*;
+    use webkit2gtk::{
+        DeviceInfoPermissionRequest, PermissionRequestExt, SettingsExt, UserMediaPermissionRequest,
+        UserMediaPermissionRequestExt, WebViewExt,
+    };
     let view = webview.inner();
+
+    view.connect_permission_request(|_, request| {
+        let allowed = match request.downcast_ref::<UserMediaPermissionRequest>() {
+            Some(media) => media.is_for_audio_device() && !media.is_for_video_device(),
+            None => request.is::<DeviceInfoPermissionRequest>(),
+        };
+        if allowed {
+            request.allow();
+        }
+        allowed // false: let WebKit apply its default
+    });
+
     let Some(settings) = view.settings() else {
-        eprintln!("[spore] WebKitGTK settings unavailable; WebRTC stays disabled");
+        eprintln!("[spore] WebKitGTK settings unavailable; WebRTC and media capture stay disabled");
         return;
     };
     if settings.enables_webrtc() && settings.enables_media_stream() {
@@ -141,7 +160,7 @@ pub fn run() {
         .setup(|app| {
             #[cfg(target_os = "linux")]
             if let Some(window) = app.get_webview_window("main") {
-                window.with_webview(enable_webkitgtk_webrtc)?;
+                window.with_webview(configure_webkitgtk_media)?;
             }
             #[cfg(not(target_os = "linux"))]
             let _ = app;
@@ -166,7 +185,11 @@ pub fn run() {
             rtc::rtc_set_remote_description,
             rtc::rtc_send,
             rtc::rtc_close_channel,
-            rtc::rtc_close_peer
+            rtc::rtc_close_peer,
+            rtc::rtc_audio_source_new,
+            rtc::rtc_add_audio_track,
+            rtc::rtc_audio_push,
+            rtc::rtc_audio_source_close
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

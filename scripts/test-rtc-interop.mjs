@@ -9,8 +9,11 @@ import { join } from 'node:path';
 const chromeBin = process.env.CHROME ?? 'google-chrome';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+let rustExited = null; // set while a Rust test runs; waitFile aborts if it exits early
+
 async function waitFile(path, timeoutMs) {
   for (const end = Date.now() + timeoutMs; Date.now() < end; await sleep(100)) {
+    if (rustExited) throw new Error(`Rust side exited (${rustExited.code}) before writing ${path}:\n${rustExited.out().slice(-3000)}`);
     if (existsSync(path)) {
       const s = readFileSync(path, 'utf8');
       if (s) return s;
@@ -22,7 +25,7 @@ async function waitFile(path, timeoutMs) {
 async function openPage() {
   const port = 9300 + Math.floor(Math.random() * 500);
   const chrome = spawn(chromeBin, [
-    '--headless=new', `--remote-debugging-port=${port}`, '--no-first-run',
+    '--headless=new', `--remote-debugging-port=${port}`, '--no-first-run', '--autoplay-policy=no-user-gesture-required',
     `--user-data-dir=${mkdtempSync(join(tmpdir(), 'spore-interop-chrome-'))}`, 'about:blank',
   ], { stdio: 'ignore' });
   let target;
@@ -70,15 +73,91 @@ const BROWSER_PEER = `
   });
 `;
 
-async function run(role) {
+// Browser side of the audio checks: measure the dominant frequency of a received stream.
+const MEASURE_HZ = `
+  window.peakHz = async (stream) => {
+    const ctx = new AudioContext({ sampleRate: 48000 });
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 8192;
+    ctx.createMediaStreamSource(stream).connect(analyser);
+    // Chrome only pulls a remote track through Web Audio while it's also attached to a media element.
+    const el = new Audio(); el.srcObject = stream; el.muted = true; await el.play().catch(() => {});
+    await new Promise((r) => setTimeout(r, 2500));
+    const bins = new Float32Array(analyser.frequencyBinCount);
+    analyser.getFloatFrequencyData(bins);
+    let peak = 1;
+    for (let i = 1; i < bins.length; i++) if (bins[i] > bins[peak]) peak = i;
+    return Math.round(peak * 48000 / 8192);
+  };
+`;
+const GATHERED = `new Promise((r) => (pc.iceGatheringState === 'complete' ? r() : pc.addEventListener('icegatheringstatechange', () => pc.iceGatheringState === 'complete' && r())))`;
+
+async function runAudio(role) {
   const dir = mkdtempSync(join(tmpdir(), 'spore-interop-'));
-  const cargo = spawn('cargo', ['test', '--lib', 'browser_interop', '--', '--ignored', '--nocapture'], {
+  const cargo = spawn('cargo', ['test', '--lib', 'rtc::browser_interop::audio_interop_with_browser', '--', '--ignored', '--nocapture', '--exact'], {
     cwd: 'src-tauri', env: { ...process.env, SPORE_INTEROP_DIR: dir, SPORE_INTEROP_ROLE: role }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let cargoOut = '';
   cargo.stdout.on('data', (d) => (cargoOut += d));
   cargo.stderr.on('data', (d) => (cargoOut += d));
-  const cargoExit = new Promise((r) => cargo.on('exit', r));
+  rustExited = null;
+  const cargoExit = new Promise((r) => cargo.on('exit', (code) => { rustExited = { code, out: () => cargoOut }; r(code); }));
+  const page = await openPage();
+  try {
+    await page.evaluate(MEASURE_HZ);
+    let result;
+    if (role === 'offer') {
+      // Rust broadcasts; the browser listens and measures.
+      const offer = await waitFile(join(dir, 'offer.json'), 15 * 60_000);
+      const answer = await page.evaluate(`(async () => {
+        const pc = window.pc = new RTCPeerConnection();
+        window.stream = new Promise((r) => (pc.ontrack = (e) => r(e.streams[0] ?? new MediaStream([e.track]))));
+        await pc.setRemoteDescription(${offer});
+        await pc.setLocalDescription(await pc.createAnswer());
+        await ${GATHERED};
+        return JSON.stringify(pc.localDescription);
+      })()`);
+      writeFileSync(join(dir, 'answer.json'), answer);
+      const hz = await page.evaluate('window.stream.then(window.peakHz)');
+      writeFileSync(join(dir, 'result.json'), JSON.stringify({ hz }));
+      if (Math.abs(hz - 440) > 15) throw new Error(`browser heard ${hz} Hz from the Rust broadcast, expected ~440`);
+      result = `browser heard ${hz} Hz`;
+    } else {
+      // The browser broadcasts an oscillator; Rust listens and checks the frequency.
+      const offer = await page.evaluate(`(async () => {
+        const ctx = new AudioContext({ sampleRate: 48000 });
+        const osc = ctx.createOscillator(); osc.frequency.value = 440;
+        const dest = ctx.createMediaStreamDestination(); osc.connect(dest); osc.start();
+        const pc = window.pc = new RTCPeerConnection();
+        for (const t of dest.stream.getTracks()) pc.addTrack(t, dest.stream);
+        await pc.setLocalDescription(await pc.createOffer());
+        await ${GATHERED};
+        return JSON.stringify(pc.localDescription);
+      })()`);
+      writeFileSync(join(dir, 'offer.json'), offer);
+      const answer = await waitFile(join(dir, 'answer.json'), 15 * 60_000);
+      await page.evaluate(`window.pc.setRemoteDescription(${answer})`);
+    }
+    const code = await Promise.race([cargoExit, sleep(60_000).then(() => 'timeout')]);
+    if (code !== 0) throw new Error(`Rust side failed (${code}):\n${cargoOut.slice(-3000)}`);
+    result ??= `Rust heard ${cargoOut.match(/decoded browser audio: (\d+) Hz/)?.[1]} Hz`;
+    console.log(`audio, ${role === 'offer' ? 'Rust broadcasts to browser' : 'browser broadcasts to Rust'}: ok (${result})`);
+  } finally {
+    page.close();
+    cargo.kill();
+  }
+}
+
+async function run(role) {
+  const dir = mkdtempSync(join(tmpdir(), 'spore-interop-'));
+  const cargo = spawn('cargo', ['test', '--lib', 'rtc::browser_interop::interop_with_browser', '--', '--ignored', '--nocapture', '--exact'], {
+    cwd: 'src-tauri', env: { ...process.env, SPORE_INTEROP_DIR: dir, SPORE_INTEROP_ROLE: role }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let cargoOut = '';
+  cargo.stdout.on('data', (d) => (cargoOut += d));
+  cargo.stderr.on('data', (d) => (cargoOut += d));
+  rustExited = null;
+  const cargoExit = new Promise((r) => cargo.on('exit', (code) => { rustExited = { code, out: () => cargoOut }; r(code); }));
 
   const page = await openPage();
   try {
@@ -120,3 +199,5 @@ async function run(role) {
 
 await run('offer');
 await run('answer');
+await runAudio('offer');
+await runAudio('answer');

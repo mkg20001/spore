@@ -35,7 +35,135 @@ type RtcEvent =
   | { type: 'connectionState'; state: RTCPeerConnectionState }
   | { type: 'dataChannel'; channel: number; label: string }
   | { type: 'open'; channel: number }
-  | { type: 'close'; channel: number };
+  | { type: 'close'; channel: number }
+  | { type: 'track' };
+
+/** Frames on this channel id carry decoded radio audio (see AUDIO_FRAME_CHANNEL in rtc.rs). */
+const AUDIO_FRAME_CHANNEL = 0xffff;
+/** Opus' rate; PCM is exchanged with Rust at 48 kHz, so the audio contexts run at it too. */
+const SAMPLE_RATE = 48000;
+
+// ScriptProcessorNode, not AudioWorklet: in WebKitGTK an AudioContext that loads a worklet module
+// gets stuck "interrupted" and never renders, while ScriptProcessor runs reliably.
+const BLOCK = 2048; // ~43 ms per callback: slack for main-thread hiccups
+
+function newAudioContext(): AudioContext {
+  const ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
+  // Contexts created outside a click may start suspended; resume now and on the next interaction.
+  void ctx.resume();
+  const unlock = () => void ctx.resume();
+  document.addEventListener('pointerdown', unlock, { once: true });
+  document.addEventListener('keydown', unlock, { once: true });
+  return ctx;
+}
+
+const toInt16 = (x: number) => Math.max(-32768, Math.min(32767, Math.round(x * 32767)));
+
+/** Jitter buffer for incoming interleaved stereo Int16 PCM. */
+export class PcmPlayer {
+  private queue: Int16Array[] = [];
+  private offset = 0; // samples consumed from queue[0]
+  private buffered = 0; // frames (per channel) queued
+  private playing = false;
+  // Start (and restart after an underrun) once this much is queued; cap to bound latency.
+  private readonly startAt = 0.12 * SAMPLE_RATE;
+  private readonly maxBuffered = 1 * SAMPLE_RATE;
+
+  push(pcm: Int16Array) {
+    this.queue.push(pcm);
+    this.buffered += pcm.length / 2;
+    while (this.buffered > this.maxBuffered && this.queue.length > 1) {
+      const dropped = this.queue.shift()!;
+      this.buffered -= (dropped.length - this.offset) / 2;
+      this.offset = 0;
+    }
+  }
+
+  /** Fills one output block; outputs silence while (re)buffering. */
+  fill(left: Float32Array, right: Float32Array) {
+    if (!this.playing && this.buffered >= this.startAt) this.playing = true;
+    for (let i = 0; i < left.length; i++) {
+      const frame = this.queue[0];
+      if (!this.playing || !frame) {
+        this.playing = false; // underrun: silence until the buffer refills
+        left[i] = right[i] = 0;
+        continue;
+      }
+      left[i] = frame[this.offset] / 32768;
+      right[i] = frame[this.offset + 1] / 32768;
+      this.offset += 2;
+      this.buffered -= 1;
+      if (this.offset >= frame.length) {
+        this.queue.shift();
+        this.offset = 0;
+      }
+    }
+  }
+}
+
+/**
+ * A broadcast stream encoded by Rust once for all listeners: the stream's audio is tapped as PCM and
+ * pushed to a Rust audio source, which each listener's peer connection gets a track of.
+ */
+interface BroadcastSource {
+  id: Promise<number>;
+  users: number;
+  close: () => void;
+}
+const broadcastSources = new Map<MediaStream, BroadcastSource>();
+
+function acquireBroadcastSource(stream: MediaStream): BroadcastSource {
+  const existing = broadcastSources.get(stream);
+  if (existing) {
+    existing.users++;
+    return existing;
+  }
+  let ctx: AudioContext | null = null;
+  let closed = false;
+  const id = (async () => {
+    const sourceId = await invoke<number>('rtc_audio_source_new');
+    ctx = newAudioContext();
+    const tap = ctx.createScriptProcessor(BLOCK, 2, 2);
+    ctx.createMediaStreamSource(stream).connect(tap);
+    // A ScriptProcessor only runs while connected to the output; its output stays silent.
+    tap.connect(ctx.destination);
+    // One push at a time so PCM reaches the encoder in order.
+    let pushes: Promise<unknown> = Promise.resolve();
+    tap.onaudioprocess = (e) => {
+      e.outputBuffer.getChannelData(0).fill(0);
+      e.outputBuffer.getChannelData(1).fill(0);
+      if (closed) return;
+      const left = e.inputBuffer.getChannelData(0);
+      const right = e.inputBuffer.numberOfChannels > 1 ? e.inputBuffer.getChannelData(1) : left; // mono -> both
+      const pcm = new Int16Array(left.length * 2);
+      for (let i = 0; i < left.length; i++) {
+        pcm[2 * i] = toInt16(left[i]);
+        pcm[2 * i + 1] = toInt16(right[i]);
+      }
+      const bytes = new Uint8Array(pcm.buffer);
+      pushes = pushes
+        .then(() => invoke('rtc_audio_push', bytes, { headers: { source: String(sourceId) } }))
+        .catch((err) => console.error('[rtc] audio push failed:', err));
+    };
+    return sourceId;
+  })();
+  const source: BroadcastSource = {
+    id,
+    users: 1,
+    close: () => {
+      closed = true;
+      broadcastSources.delete(stream);
+      void ctx?.close();
+      void id.then((sourceId) => invoke('rtc_audio_source_close', { source: sourceId })).catch(() => {});
+    },
+  };
+  broadcastSources.set(stream, source);
+  return source;
+}
+
+function releaseBroadcastSource(source: BroadcastSource) {
+  if (--source.users === 0) source.close();
+}
 
 /** The subset of RTCPeerConnection the app uses, backed by Rust. */
 export class RustPeerConnection extends EventTarget {
@@ -44,13 +172,16 @@ export class RustPeerConnection extends EventTarget {
   localDescription: RTCSessionDescriptionInit | null = null;
   ondatachannel: ((ev: { channel: RTCDataChannel }) => void) | null = null;
   onconnectionstatechange: ((ev: Event) => void) | null = null;
+  ontrack: ((ev: RTCTrackEvent) => void) | null = null;
 
   /** Resolves to the Rust peer id. */
   readonly ready: Promise<number>;
   private readonly channels = new Map<number, RustDataChannel>();
-  /** Channels created locally whose Rust id isn't assigned yet; offers must include them. */
+  /** Channels/tracks being set up in Rust; offers must include them. */
   private pendingChannels: Promise<unknown>[] = [];
   private closed = false;
+  private broadcasts: BroadcastSource[] = [];
+  private player: { ctx: AudioContext; pcm: PcmPlayer } | null = null;
 
   constructor(config: RTCConfiguration) {
     super();
@@ -70,6 +201,19 @@ export class RustPeerConnection extends EventTarget {
       });
     this.pendingChannels.push(created);
     return dc as unknown as RTCDataChannel;
+  }
+
+  /** Sends the stream's audio to this peer, Opus-encoded by Rust. Only audio is supported. */
+  addTrack(track: MediaStreamTrack, ...streams: MediaStream[]): RTCRtpSender {
+    if (track.kind !== 'audio') throw new Error('The Rust WebRTC backend only carries audio tracks');
+    const source = acquireBroadcastSource(streams[0] ?? new MediaStream([track]));
+    this.broadcasts.push(source);
+    this.pendingChannels.push(
+      Promise.all([this.ready, source.id]).then(([peer, sourceId]) =>
+        invoke('rtc_add_audio_track', { peer, source: sourceId })
+      )
+    );
+    return {} as RTCRtpSender;
   }
 
   // Rust applies the local description and waits for ICE gathering inside create*; the returned
@@ -97,6 +241,9 @@ export class RustPeerConnection extends EventTarget {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    for (const source of this.broadcasts) releaseBroadcastSource(source);
+    this.broadcasts = [];
+    void this.player?.ctx.close();
     this.setConnectionState('closed');
     void this.ready.then((peer) => invoke('rtc_close_peer', { peer })).catch((e) => console.error('[rtc] close failed:', e));
   }
@@ -116,7 +263,8 @@ export class RustPeerConnection extends EventTarget {
     this.dispatchEvent(ev);
   }
 
-  private onEvent(ev: RtcEvent) {
+  /** @internal exposed for tests */
+  onEvent(ev: RtcEvent) {
     switch (ev.type) {
       case 'connectionState':
         if (!this.closed) this.setConnectionState(ev.state);
@@ -135,12 +283,38 @@ export class RustPeerConnection extends EventTarget {
         this.channels.get(ev.channel)?.setState('closed');
         this.channels.delete(ev.channel);
         break;
+      case 'track':
+        this.startPlayer();
+        break;
     }
   }
 
+  /** Remote audio: Rust sends decoded PCM, played into a MediaStream handed out via a 'track' event. */
+  private startPlayer() {
+    if (this.player) return;
+    const ctx = newAudioContext();
+    const pcm = new PcmPlayer();
+    this.player = { ctx, pcm };
+    const node = ctx.createScriptProcessor(BLOCK, 0, 2);
+    node.onaudioprocess = (e) => pcm.fill(e.outputBuffer.getChannelData(0), e.outputBuffer.getChannelData(1));
+    const dest = ctx.createMediaStreamDestination();
+    node.connect(dest);
+    const ev = Object.assign(new Event('track'), {
+      track: dest.stream.getAudioTracks()[0],
+      streams: [dest.stream],
+    }) as unknown as RTCTrackEvent;
+    this.ontrack?.(ev);
+    this.dispatchEvent(ev);
+  }
+
   /** Raw frame from Rust: [channel u16 BE][is_text u8][payload]. */
-  private onFrame(buf: ArrayBuffer) {
+  /** @internal exposed for tests */
+  onFrame(buf: ArrayBuffer) {
     const view = new DataView(buf);
+    if (view.getUint16(0) === AUDIO_FRAME_CHANNEL) {
+      this.player?.pcm.push(new Int16Array(buf.slice(3)));
+      return;
+    }
     const dc = this.channels.get(view.getUint16(0));
     if (!dc) return;
     const payload = buf.slice(3);
