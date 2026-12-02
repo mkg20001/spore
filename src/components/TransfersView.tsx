@@ -1,4 +1,5 @@
-import { FC } from 'react';
+import { useRef, FC } from 'react';
+import { useVirtualRows } from '../lib/useVirtualRows';
 import { Download, Upload, Pause, Play, Trash2, CheckCircle2, Clock, ArrowDownCircle, ArrowUpCircle, Folder } from 'lucide-react';
 import { Track, TransferItem } from '../types';
 
@@ -23,6 +24,13 @@ export const TransfersView: FC<TransfersViewProps> = ({
 }) => {
   const downloads = transfers.filter((t) => t.type === 'download');
   const uploads = transfers.filter((t) => t.type === 'upload');
+
+  // Both queues share one scroll area, so each table is offset by its position inside it.
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const dlBodyRef = useRef<HTMLTableSectionElement>(null);
+  const ulBodyRef = useRef<HTMLTableSectionElement>(null);
+  const dl = useVirtualRows(downloads.length, scrollRef, 46, dlBodyRef);
+  const ul = useVirtualRows(uploads.length, scrollRef, 34, ulBodyRef);
 
   const totalDlSpeed = downloads
     .filter((d) => d.status === 'transferring')
@@ -96,7 +104,7 @@ export const TransfersView: FC<TransfersViewProps> = ({
       </div>
 
       {/* Main Transfers List */}
-      <div className="flex-1 overflow-auto divide-y divide-neutral-900">
+      <div ref={scrollRef} className="flex-1 overflow-auto divide-y divide-neutral-900">
         {/* DOWNLOADS SECTION */}
         <div className="bg-neutral-950">
           <div className="px-4 py-2 bg-neutral-900/40 text-[11px] text-neutral-400 uppercase tracking-wider font-semibold flex items-center gap-2">
@@ -117,7 +125,7 @@ export const TransfersView: FC<TransfersViewProps> = ({
                 <th className="py-1.5 px-3 text-center w-20">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-neutral-900">
+            <tbody ref={dlBodyRef} className="divide-y divide-neutral-900">
               {downloads.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-8 text-center text-neutral-500 text-xs font-sans">
@@ -125,8 +133,10 @@ export const TransfersView: FC<TransfersViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                downloads.map((item) => (
-                  <tr key={item.id} className="hover:bg-neutral-900/40 transition-colors">
+                <>
+                {dl.padTop > 0 && <tr style={{ height: dl.padTop }} />}
+                {dl.rows.map(({ index }) => { const item = downloads[index]; return (
+                  <tr key={item.id} data-index={index} ref={dl.measureRef} className="hover:bg-neutral-900/40 transition-colors">
                     <td className="py-2 px-3 font-sans">
                       <div className="text-neutral-200 font-medium truncate max-w-xs">{item.track.title}</div>
                       <div className="text-[11px] text-neutral-500 truncate">{item.track.artist} - {item.track.album}</div>
@@ -210,7 +220,9 @@ export const TransfersView: FC<TransfersViewProps> = ({
                       </div>
                     </td>
                   </tr>
-                ))
+                ); })}
+                {dl.padBottom > 0 && <tr style={{ height: dl.padBottom }} />}
+                </>
               )}
             </tbody>
           </table>
@@ -234,7 +246,7 @@ export const TransfersView: FC<TransfersViewProps> = ({
                 <th className="py-1.5 px-3 text-center w-28">Status</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-neutral-900">
+            <tbody ref={ulBodyRef} className="divide-y divide-neutral-900">
               {uploads.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-6 text-center text-neutral-500 text-xs font-sans">
@@ -242,8 +254,10 @@ export const TransfersView: FC<TransfersViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                uploads.map((item) => (
-                  <tr key={item.id} className="hover:bg-neutral-900/40">
+                <>
+                {ul.padTop > 0 && <tr style={{ height: ul.padTop }} />}
+                {ul.rows.map(({ index }) => { const item = uploads[index]; return (
+                  <tr key={item.id} data-index={index} ref={ul.measureRef} className="hover:bg-neutral-900/40">
                     <td className="py-2 px-3 font-sans text-neutral-200">{item.track.title}</td>
                     <td className="py-2 px-3 text-cyan-400 text-[11px]">@{item.peerUser}</td>
                     <td className="py-2 px-3">
@@ -259,7 +273,9 @@ export const TransfersView: FC<TransfersViewProps> = ({
                       </span>
                     </td>
                   </tr>
-                ))
+                ); })}
+                {ul.padBottom > 0 && <tr style={{ height: ul.padBottom }} />}
+                </>
               )}
             </tbody>
           </table>
