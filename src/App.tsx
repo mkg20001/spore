@@ -19,22 +19,16 @@ import {
   setStoredUsername,
 } from './lib/freenetP2p';
 
-const SHARES_STORAGE_KEY = 'spore_shares_v1';
-const loadStoredShares = (): Track[] => {
-  try {
-    const raw = localStorage.getItem(SHARES_STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as Track[]) : [];
-  } catch {
-    return [];
-  }
-};
+// Old location of the library; migrated once into the Rust-managed library.json.
+const LEGACY_SHARES_KEY = 'spore_shares_v1';
 
 export function App() {
   const [activeTab, setActiveTab] = useState<'search' | 'transfers' | 'shares' | 'radio'>('shares');
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
-  const [shares, setShares] = useState<Track[]>(loadStoredShares);
+  const [shares, setShares] = useState<Track[]>([]);
+  const [libraryLoaded, setLibraryLoaded] = useState(false);
   const [networkPeers, setNetworkPeers] = useState<PeerInfo[]>([]);
   const [networkResults, setNetworkResults] = useState<SearchResult[]>([]);
   const [isSyncingNetwork, setIsSyncingNetwork] = useState(false);
@@ -81,10 +75,23 @@ export function App() {
   // Scanning a folder is slow (ID3/FLAC parsing + BLAKE3 hashing over a whole library): keep the result past a
   // restart instead of asking for it again every time the app opens.
   useEffect(() => {
-    try {
-      localStorage.setItem(SHARES_STORAGE_KEY, JSON.stringify(shares));
-    } catch {}
-  }, [shares]);
+    invoke<Track[] | null>('load_library')
+      .then((saved) => {
+        const legacy = saved ? null : localStorage.getItem(LEGACY_SHARES_KEY);
+        if (saved) setShares(saved);
+        else if (legacy) setShares(JSON.parse(legacy) as Track[]);
+        setLibraryLoaded(true);
+      })
+      // Leave libraryLoaded false: saving now would overwrite the unreadable library with an empty one.
+      .catch((err) => console.error('Failed to load library, not saving changes this session:', err));
+  }, []);
+
+  useEffect(() => {
+    if (!libraryLoaded) return;
+    invoke('save_library', { tracks: shares })
+      .then(() => localStorage.removeItem(LEGACY_SHARES_KEY))
+      .catch((err) => console.error('Failed to save library:', err));
+  }, [shares, libraryLoaded]);
 
   useEffect(() => {
     if (radioQueue.length === 0 && shares.length > 0) {

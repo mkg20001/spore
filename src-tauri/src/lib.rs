@@ -3,6 +3,8 @@ mod transfers;
 mod ws_proxy;
 
 use scanner::{scan_folder, hash_file_blake3, update_track_tags, TrackMetadata, UpdateTagPayload};
+use std::path::PathBuf;
+use tauri::Manager;
 use transfers::{
     cancel_download_part as cancel_part_impl, default_download_dir, finalize_download as finalize_impl,
     read_file_chunk as read_chunk_impl, write_file_chunk as write_chunk_impl,
@@ -30,6 +32,45 @@ async fn compute_file_hash(file_path: String) -> Result<String, String> {
 #[tauri::command]
 async fn save_track_tags(payload: UpdateTagPayload) -> Result<TrackMetadata, String> {
     blocking(move || update_track_tags(payload)).await
+}
+
+/// The scanned library outgrows WebKit's ~5 MB localStorage quota, so it lives in a file instead.
+fn library_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("No app data dir: {}", e))?;
+    Ok(dir.join("library.json"))
+}
+
+/// Returns the saved library, or `null` if none has been saved yet.
+#[tauri::command]
+async fn load_library(app: tauri::AppHandle) -> Result<Option<serde_json::Value>, String> {
+    let path = library_path(&app)?;
+    blocking(move || match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| format!("Corrupt library file {}: {}", path.display(), e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Failed to read {}: {}", path.display(), e)),
+    })
+    .await
+}
+
+#[tauri::command]
+async fn save_library(app: tauri::AppHandle, tracks: serde_json::Value) -> Result<(), String> {
+    let path = library_path(&app)?;
+    blocking(move || {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
+        }
+        // Write then rename, so a crash mid-write can't leave a truncated library behind.
+        let tmp = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec(&tracks).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, bytes).map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("Failed to replace {}: {}", path.display(), e))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -79,6 +120,8 @@ pub fn run() {
             scan_music_folder,
             compute_file_hash,
             save_track_tags,
+            load_library,
+            save_library,
             get_default_download_dir,
             read_file_chunk,
             write_file_chunk,
