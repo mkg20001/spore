@@ -41,6 +41,10 @@
           # cmake is only for the opus crate's build script, not a cmake project.
           dontUseCmakeConfigure = true;
 
+          # The WebRTC tests open real peer connections; the build sandbox has only loopback, where
+          # webrtc-rs can't create a peer. They run in the dev shell (cargo test) instead.
+          checkFlags = [ "--skip=rtc::tests" ];
+
           buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxLibs;
 
           meta = {
