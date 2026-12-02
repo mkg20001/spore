@@ -12,7 +12,8 @@
     "build:debug": "tauri build --debug",
     "preview:landing": "npx serve docs",
     "publish:freenet": "freenet publish --contract-type webapp docs/",
-    "test:retries": "node scripts/test-download-retries.mjs"
+    "test:retries": "node scripts/test-download-retries.mjs",
+    "test:rtc-interop": "node scripts/test-rtc-interop.mjs"
   },
   "dependencies": {
     "@freenetorg/freenet-stdlib": "^0.4.0",

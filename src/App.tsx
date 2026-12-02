@@ -18,6 +18,7 @@ import {
   publishCatalogToFreenet,
   setStoredUsername,
 } from './lib/freenetP2p';
+import { getRtcBackend, setRtcBackend, webviewHasWebRtc, RtcBackend } from './lib/rtc';
 
 // Old location of the library; migrated once into the Rust-managed library.json.
 const LEGACY_SHARES_KEY = 'spore_shares_v1';
@@ -465,6 +466,26 @@ export function App() {
             <Radio className="w-3 h-3 text-emerald-400 animate-pulse" />
             <span className="text-[11px]">Freenet Node: <b className="text-emerald-400">127.0.0.1:7509</b></span>
           </div>
+          <label
+            className="flex items-center gap-1 text-[11px] text-neutral-400"
+            title="Which WebRTC implementation P2P transfers and radio use. Auto picks the webview's own when it has one, otherwise the built-in Rust one. Changing it reloads the app."
+          >
+            WebRTC:
+            <select
+              value={getRtcBackend()}
+              onChange={(e) => {
+                setRtcBackend(e.target.value as RtcBackend);
+                window.location.reload();
+              }}
+              className="bg-neutral-950 text-neutral-200 border border-neutral-800 rounded px-1 py-0.5 focus:outline-none"
+            >
+              <option value="auto">Auto ({webviewHasWebRtc() ? 'webview' : 'Rust'})</option>
+              <option value="webview" disabled={!webviewHasWebRtc()}>
+                Webview{webviewHasWebRtc() ? '' : ' (unavailable)'}
+              </option>
+              <option value="rust">Rust</option>
+            </select>
+          </label>
           <div className="flex items-center gap-1 text-[11px] text-neutral-400 bg-neutral-950 px-2 py-1 rounded border border-neutral-800">
             <Shield className="w-3 h-3 text-cyan-400 shrink-0" />
             <span>@</span>

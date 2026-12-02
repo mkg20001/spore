@@ -1,3 +1,4 @@
+mod rtc;
 mod scanner;
 mod transfers;
 mod ws_proxy;
@@ -136,6 +137,7 @@ fn enable_webkitgtk_webrtc(webview: tauri::webview::PlatformWebview) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .manage(rtc::RtcState::default())
         .setup(|app| {
             #[cfg(target_os = "linux")]
             if let Some(window) = app.get_webview_window("main") {
@@ -156,7 +158,15 @@ pub fn run() {
             write_file_chunk,
             finalize_download,
             cancel_download_part,
-            get_freenet_proxy_ws_url
+            get_freenet_proxy_ws_url,
+            rtc::rtc_new_peer,
+            rtc::rtc_create_data_channel,
+            rtc::rtc_create_offer,
+            rtc::rtc_create_answer,
+            rtc::rtc_set_remote_description,
+            rtc::rtc_send,
+            rtc::rtc_close_channel,
+            rtc::rtc_close_peer
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -16,6 +16,7 @@ import { ContractCodeT } from "@freenetorg/freenet-stdlib/common";
 import { RelatedContractsT } from "@freenetorg/freenet-stdlib/client-request";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { invoke } from "@tauri-apps/api/core";
+import { createPeerConnection } from "./rtc";
 import p2pWasmUrl from "../wasm/p2p_contract.wasm?url";
 import { SearchResult, Track } from "../types";
 
@@ -579,7 +580,7 @@ export class FreenetP2pNode {
 
   private async acceptOffer(sigId: string, sig: P2pSignal): Promise<void> {
     if (!this.api || !sig.offer) return;
-    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const pc = createPeerConnection(RTC_CONFIG);
 
     pc.ondatachannel = (ev) => {
       const dc = ev.channel;
@@ -807,7 +808,7 @@ export class FreenetP2pNode {
       throw new Error("Freenet node not connected");
     }
 
-    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const pc = createPeerConnection(RTC_CONFIG);
     const dc = pc.createDataChannel("spore-p2p", { ordered: true });
     dc.binaryType = "arraybuffer";
 
