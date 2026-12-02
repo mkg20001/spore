@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, FC, Dispatch, SetStateAction } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Radio,
   Play,
@@ -256,6 +257,15 @@ export const RadioView: FC<RadioViewProps> = ({
 
   // Track queue progression when broadcasting
   const currentBroadcastTrack = broadcastQueue[queueIndex] || null;
+
+  // The queue is the whole library after a scan and this view stays mounted: only render visible rows.
+  const queueScrollRef = useRef<HTMLDivElement>(null);
+  const queueVirtualizer = useVirtualizer({
+    count: broadcastQueue.length,
+    getScrollElement: () => queueScrollRef.current,
+    estimateSize: () => 56,
+    overscan: 10,
+  });
   const radioPermalink = `spore:radio:${roomId}`;
 
   const getNowPlayingLabel = () => {
@@ -1175,12 +1185,20 @@ export const RadioView: FC<RadioViewProps> = ({
             </div>
 
             {/* Queue List */}
-            <div className="flex-1 overflow-y-auto space-y-1 pr-1 font-mono text-xs">
-              {broadcastQueue.map((t, idx) => {
+            <div ref={queueScrollRef} className="flex-1 overflow-y-auto pr-1 font-mono text-xs">
+              <div className="relative w-full" style={{ height: queueVirtualizer.getTotalSize() }}>
+              {queueVirtualizer.getVirtualItems().map(({ index: idx, start }) => {
+                const t = broadcastQueue[idx];
                 const isCurrent = idx === queueIndex;
                 return (
                   <div
                     key={`${t.blake3_hash}-${idx}`}
+                    data-index={idx}
+                    ref={queueVirtualizer.measureElement}
+                    className="absolute left-0 top-0 w-full pb-1"
+                    style={{ transform: `translateY(${start}px)` }}
+                  >
+                  <div
                     className={`p-2.5 rounded-lg flex items-center justify-between gap-2 border transition-colors ${
                       isCurrent
                         ? 'bg-emerald-950/40 border-emerald-800/80 text-emerald-200'
@@ -1228,8 +1246,10 @@ export const RadioView: FC<RadioViewProps> = ({
                       </button>
                     </div>
                   </div>
+                  </div>
                 );
               })}
+              </div>
 
               {broadcastQueue.length === 0 && (
                 <div className="text-center py-12 text-neutral-500 text-xs">

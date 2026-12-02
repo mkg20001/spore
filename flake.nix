@@ -25,7 +25,7 @@
 
           npmDeps = pkgs.fetchNpmDeps {
             inherit (finalAttrs) src;
-            hash = "sha256-roGbNSu/+uLc6XoUQnxrRWEKE0GPRAVOBHV5XO3AOlA=";
+            hash = "sha256-mOSvKwusfu7uSnYNA8GHzxpRnsDixEuEt4vsKiM4bAM=";
           };
 
           nativeBuildInputs = with pkgs; [

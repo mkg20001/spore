@@ -1,4 +1,5 @@
-import { useState, FC } from 'react';
+import { useState, useRef, FC } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { Folder, FolderCheck, RefreshCw, HardDrive, Music, Disc, Hash, Globe2, Play, Pencil } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { Track } from '../types';
@@ -47,6 +48,18 @@ export const MySharesView: FC<MySharesViewProps> = ({
     onSetShares(updatedList);
     setScanMessage(`Updated metadata & rehashed: ${updatedTrack.artist} — ${updatedTrack.title}`);
   };
+
+  // Only render visible rows: a full library is thousands of rows and froze the UI after a scan.
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const virtualizer = useVirtualizer({
+    count: shares.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 30,
+    overscan: 20,
+  });
+  const virtualRows = virtualizer.getVirtualItems();
+  const padTop = virtualRows[0]?.start ?? 0;
+  const padBottom = virtualRows.length ? virtualizer.getTotalSize() - virtualRows[virtualRows.length - 1].end : 0;
 
   const totalBytes = shares.reduce((acc, t) => acc + t.size_bytes, 0);
   const totalGB = (totalBytes / (1024 * 1024 * 1024)).toFixed(2);
@@ -156,7 +169,7 @@ export const MySharesView: FC<MySharesViewProps> = ({
       </div>
 
       {/* Local Tracklist Table */}
-      <div className="flex-1 overflow-auto">
+      <div ref={scrollRef} className="flex-1 overflow-auto">
         <table className="w-full text-left border-collapse text-xs select-none">
           <thead className="bg-neutral-900 sticky top-0 border-b border-neutral-800 text-[11px] text-neutral-400 uppercase tracking-wider z-10">
             <tr>
@@ -179,10 +192,13 @@ export const MySharesView: FC<MySharesViewProps> = ({
                 </td>
               </tr>
             ) : (
-              shares.map((track, i) => {
+              <>
+              {padTop > 0 && <tr style={{ height: padTop }} />}
+              {virtualRows.map(({ index: i }) => {
+                const track = shares[i];
                 const isAudio = ['MP3', 'FLAC', 'WAV', 'OGG', 'OPUS', 'M4A', 'AAC', 'AIFF'].includes(track.format.toUpperCase());
                 return (
-                  <tr key={i} className="hover:bg-neutral-900/40 group">
+                  <tr key={i} data-index={i} ref={virtualizer.measureElement} className="hover:bg-neutral-900/40 group">
                     <td className="py-1.5 px-3 text-center">
                       {isAudio ? (
                         <button
@@ -238,7 +254,9 @@ export const MySharesView: FC<MySharesViewProps> = ({
                     </td>
                   </tr>
                 );
-              })
+              })}
+              {padBottom > 0 && <tr style={{ height: padBottom }} />}
+              </>
             )}
           </tbody>
         </table>

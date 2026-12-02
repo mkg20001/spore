@@ -1,4 +1,5 @@
-import { FC } from 'react';
+import { useRef, FC } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { X, Folder, Download, Disc } from 'lucide-react';
 import { Track } from '../types';
 
@@ -17,6 +18,17 @@ export const BrowseSharesModal: FC<BrowseSharesModalProps> = ({
   onDownloadTrack,
   onDownloadAll,
 }) => {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const virtualizer = useVirtualizer({
+    count: tracks.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 34,
+    overscan: 20,
+  });
+  const virtualRows = virtualizer.getVirtualItems();
+  const padTop = virtualRows[0]?.start ?? 0;
+  const padBottom = virtualRows.length ? virtualizer.getTotalSize() - virtualRows[virtualRows.length - 1].end : 0;
+
   if (!username) return null;
 
   return (
@@ -63,7 +75,7 @@ export const BrowseSharesModal: FC<BrowseSharesModalProps> = ({
         </div>
 
         {/* Tracks Table */}
-        <div className="flex-1 overflow-auto">
+        <div ref={scrollRef} className="flex-1 overflow-auto">
           {tracks.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-neutral-500 font-sans text-xs">
               This peer has not published any public folders yet.
@@ -81,8 +93,9 @@ export const BrowseSharesModal: FC<BrowseSharesModalProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-neutral-900">
-                {tracks.map((track, i) => (
-                  <tr key={i} className="hover:bg-neutral-800/40">
+                {padTop > 0 && <tr style={{ height: padTop }} />}
+                {virtualRows.map(({ index: i }) => { const track = tracks[i]; return (
+                  <tr key={i} data-index={i} ref={virtualizer.measureElement} className="hover:bg-neutral-800/40">
                     <td className="py-2 px-3 font-sans text-neutral-200">
                       <span className="text-neutral-500 font-mono mr-2">{(i + 1).toString().padStart(2, '0')}</span>
                       {track.title}
@@ -109,7 +122,8 @@ export const BrowseSharesModal: FC<BrowseSharesModalProps> = ({
                       </button>
                     </td>
                   </tr>
-                ))}
+                ); })}
+                {padBottom > 0 && <tr style={{ height: padBottom }} />}
               </tbody>
             </table>
           )}
