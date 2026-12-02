@@ -307,16 +307,28 @@ export function App() {
       track: res.track,
     };
     setTransfers((prev) => [newItem, ...prev]);
+    runDownload(newItem, 0);
+  };
 
-    void p2pNodeRef.current?.startDownload(transferId, res.peerId, res.track, downloadDir, {
+  const runDownload = (target: TransferItem, resumeFrom: number) => {
+    const transferId = target.id;
+    const update = (fn: (item: TransferItem) => TransferItem) =>
+      setTransfers((prev) => prev.map((item) => (item.id === transferId ? fn(item) : item)));
+
+    void p2pNodeRef.current?.startDownload(transferId, target.peerId!, target.track, downloadDir, {
       onProgress: (transferredBytes, speedBps, etaSecs) => {
-        setTransfers((prev) =>
-          prev.map((item) => {
-            if (item.id !== transferId) return item;
-            const pct = item.track.size_bytes > 0 ? Math.min(100, (transferredBytes / item.track.size_bytes) * 100) : 0;
-            return { ...item, transferredBytes, progressPercent: pct, speedBps, etaSecs, status: 'transferring' };
-          })
-        );
+        update((item) => {
+          const pct = item.track.size_bytes > 0 ? Math.min(100, (transferredBytes / item.track.size_bytes) * 100) : 0;
+          return { ...item, transferredBytes, progressPercent: pct, speedBps, etaSecs, status: 'transferring', error: undefined };
+        });
+      },
+      onRetry: (attempt, maxRetries, delayMs, error) => {
+        update((item) => ({
+          ...item,
+          status: 'queued',
+          speedBps: 0,
+          error: `Retry ${attempt}/${maxRetries} in ${Math.round(delayMs / 1000)}s: ${error}`,
+        }));
       },
       onComplete: (localPath) => {
         setTransfers((prev) =>
@@ -335,11 +347,19 @@ export function App() {
         );
       },
       onError: (error) => {
-        setTransfers((prev) =>
-          prev.map((item) => (item.id === transferId ? { ...item, status: 'failed', error } : item))
-        );
+        update((item) => ({ ...item, status: 'failed', speedBps: 0, error }));
       },
-    });
+    }, resumeFrom);
+  };
+
+  // Manual retry once automatic retries are used up; resumes from what is already on disk.
+  const handleRetryTransfer = (id: string) => {
+    const target = transfers.find((t) => t.id === id);
+    if (!target || target.type !== 'download' || !target.peerId) return;
+    setTransfers((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, status: 'queued', error: undefined } : t))
+    );
+    runDownload(target, target.transferredBytes);
   };
 
   const handleTogglePause = (id: string) => {
@@ -488,6 +508,7 @@ export function App() {
             onChangeDownloadDir={setDownloadDir}
             onTogglePause={handleTogglePause}
             onCancelTransfer={handleCancelTransfer}
+            onRetryTransfer={handleRetryTransfer}
             onClearCompleted={handleClearCompleted}
             onPlayTrack={handlePlayTrack}
           />

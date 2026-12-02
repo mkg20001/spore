@@ -11,7 +11,8 @@
     "build:app": "npm run build && tauri build",
     "build:debug": "tauri build --debug",
     "preview:landing": "npx serve docs",
-    "publish:freenet": "freenet publish --contract-type webapp docs/"
+    "publish:freenet": "freenet publish --contract-type webapp docs/",
+    "test:retries": "node scripts/test-download-retries.mjs"
   },
   "dependencies": {
     "@freenetorg/freenet-stdlib": "^0.4.0",
