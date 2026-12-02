@@ -8,19 +8,28 @@ use transfers::{
     read_file_chunk as read_chunk_impl, write_file_chunk as write_chunk_impl,
 };
 
-#[tauri::command]
-fn scan_music_folder(folder_path: String) -> Result<Vec<TrackMetadata>, String> {
-    scan_folder(folder_path)
+/// Runs file-hashing work on the blocking thread pool so it never stalls the main (UI) thread.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("Background task failed: {}", e))?
 }
 
 #[tauri::command]
-fn compute_file_hash(file_path: String) -> Result<String, String> {
-    hash_file_blake3(file_path)
+async fn scan_music_folder(folder_path: String) -> Result<Vec<TrackMetadata>, String> {
+    blocking(move || scan_folder(folder_path)).await
 }
 
 #[tauri::command]
-fn save_track_tags(payload: UpdateTagPayload) -> Result<TrackMetadata, String> {
-    update_track_tags(payload)
+async fn compute_file_hash(file_path: String) -> Result<String, String> {
+    blocking(move || hash_file_blake3(file_path)).await
+}
+
+#[tauri::command]
+async fn save_track_tags(payload: UpdateTagPayload) -> Result<TrackMetadata, String> {
+    blocking(move || update_track_tags(payload)).await
 }
 
 #[tauri::command]
@@ -44,12 +53,12 @@ fn write_file_chunk(
 }
 
 #[tauri::command]
-fn finalize_download(
+async fn finalize_download(
     dest_dir: String,
     filename: String,
     expected_blake3: String,
 ) -> Result<String, String> {
-    finalize_impl(&dest_dir, &filename, &expected_blake3)
+    blocking(move || finalize_impl(&dest_dir, &filename, &expected_blake3)).await
 }
 
 #[tauri::command]
