@@ -98,14 +98,17 @@ async function resolve(api: FreenetWsApi, bundledHash: Uint8Array): Promise<{ co
     }
   } catch (err) {
     if (err instanceof Error && err.message.includes("withdrawn")) throw err;
-    // Not published yet, unreachable, or a bad record: stay on what we already trust.
-    console.warn("[pointer] couldn't resolve the P2P contract pointer; using the last trusted contract:", err);
+    // Not published yet, unreachable, or a bad record: stay on what we already trust. Every new
+    // connection retries, so only say so once per session.
+    if (!warned) console.warn("[pointer] couldn't resolve the P2P contract pointer; using the last trusted contract:", err);
+    warned = true;
     ok = false;
   }
   return { codeHash: fromHex(floor.codeHash), ok };
 }
 
 let current: { at: number; codeHash: Promise<Uint8Array> } | null = null;
+let warned = false;
 
 /** Starts (or refreshes) resolution over `api`; called when a Freenet connection opens. */
 export function resolveP2pContract(api: FreenetWsApi, bundledHash: Uint8Array): void {
