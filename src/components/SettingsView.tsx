@@ -1,11 +1,78 @@
 import { FC, useEffect, useState } from 'react';
 import { Settings } from 'lucide-react';
 import { getRtcBackend, setRtcBackend, webviewHasWebRtc, RtcBackend } from '../lib/rtc';
-import { getLibp2pSettings, libp2p, Libp2pInfo, Libp2pSettings, setLibp2pSettings } from '../lib/libp2p';
+import { getLibp2pSettings, libp2p, Libp2pInfo, Libp2pSettings, RuntimeUpdate, setLibp2pSettings } from '../lib/libp2p';
 import { Libp2pGraph } from './Libp2pGraph';
 
 const inputClass =
   'bg-neutral-950 text-neutral-200 border border-neutral-800 rounded px-2 py-1 focus:outline-none focus:border-emerald-500/70';
+
+const buttonClass =
+  'px-3 py-1.5 rounded border border-neutral-700 hover:border-emerald-500/70 text-neutral-200 cursor-pointer disabled:opacity-40 disabled:cursor-default';
+
+/** Checks libp2p-rtc's nightly for a newer rtc-node and installs it on request. Startup installs
+ * updates too; this is for picking one up without restarting Spore. */
+const RuntimeUpdateControls: FC<{ onUpdated: (info: Libp2pInfo) => void }> = ({ onUpdated }) => {
+  const [check, setCheck] = useState<RuntimeUpdate | null>(null);
+  const [busy, setBusy] = useState<'checking' | 'updating' | null>(null);
+  const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
+
+  const run = async (what: 'checking' | 'updating', task: () => Promise<void>) => {
+    setBusy(what);
+    setMessage(null);
+    try {
+      await task();
+    } catch (err) {
+      setMessage({ text: String(err), error: true });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const short = (sha: string | null) => (sha ? sha.slice(0, 12) : 'none');
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap gap-2">
+        <button
+          className={buttonClass}
+          disabled={busy !== null}
+          onClick={() =>
+            run('checking', async () => {
+              const result = await libp2p.checkRuntimeUpdate();
+              setCheck(result);
+              if (!result.available) setMessage({ text: `Up to date (${short(result.installed)}).` });
+            })
+          }
+        >
+          {busy === 'checking' ? 'Checking…' : 'Check for libp2p-rtc runtime update'}
+        </button>
+        {check?.available && (
+          <button
+            className={buttonClass}
+            disabled={busy !== null}
+            onClick={() =>
+              run('updating', async () => {
+                onUpdated(await libp2p.updateRuntime());
+                setCheck(null);
+                setMessage({ text: `Updated to ${short(check.latest)}; the node restarted.` });
+              })
+            }
+          >
+            {busy === 'updating' ? 'Updating…' : 'Update libp2p-rtc runtime to latest version'}
+          </button>
+        )}
+      </div>
+      {check?.available && busy === null && (
+        <p className="text-[11px] text-neutral-500">
+          Installed {short(check.installed)}; latest {short(check.latest)}, built{' '}
+          {new Date(check.latestBuilt).toLocaleString()}. Updating restarts the node, which ends open transfers and
+          radio.
+        </p>
+      )}
+      {message && <p className={`text-[11px] ${message.error ? 'text-rose-400' : 'text-neutral-500'}`}>{message.text}</p>}
+    </div>
+  );
+};
 
 /** libp2p mode options; saving restarts the app like the backend switch does. */
 const Libp2pSection: FC = () => {
@@ -78,6 +145,7 @@ const Libp2pSection: FC = () => {
       >
         Save and restart
       </button>
+      <RuntimeUpdateControls onUpdated={setInfo} />
       {info && (
         <div className="space-y-1">
           <span className="text-[11px] uppercase tracking-wider text-neutral-400 font-semibold">Connections</span>

@@ -224,6 +224,8 @@ pub fn run() {
             rtc::rtc_audio_source_close,
             rtc_node::rtc_node_start,
             rtc_node::rtc_node_stop,
+            rtc_node::rtc_node_check_update,
+            rtc_node::rtc_node_update,
             rtc_node::radio_encode_start,
             rtc_node::radio_encode,
             rtc_node::radio_encode_stop,
