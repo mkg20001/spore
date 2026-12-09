@@ -26,7 +26,7 @@
           cargoLock = {
             lockFile = ./src-tauri/Cargo.lock;
             # Git dependencies need their source hash pinned; update with the rev in Cargo.toml.
-            outputHashes."libp2p-rtc-0.1.0" = "sha256-t9qIivSWVbmcwKu8W9vcWIbyO2LmbasQyeoOEVUrH2k=";
+            outputHashes."libp2p-rtc-0.1.0" = "sha256-Kb94GmX6KNmLBQnn0agjJ3zMpp+npAzEHQDcKtk0HqE=";
           };
 
           npmDeps = pkgs.fetchNpmDeps {
@@ -47,7 +47,11 @@
 
           # The WebRTC tests open real peer connections; the build sandbox has only loopback, where
           # webrtc-rs can't create a peer. They run in the dev shell (cargo test) instead.
-          checkFlags = [ "--skip=rtc::tests" ];
+          # Network tests: no resolver config or real interfaces in the build sandbox.
+          checkFlags = [
+            "--skip=rtc::tests"
+            "--skip=libp2p_link::tests"
+          ];
 
           buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxLibs;
 

@@ -258,9 +258,19 @@ pub async fn libp2p_start(
     to_js: JsChannel<InvokeResponseBody>,
 ) -> Result<Libp2pInfo, String> {
     stop(&state).await;
-
     let data_dir = app.path().app_data_dir().map_err(err)?.join("libp2p");
     let cache_dir = app.path().app_cache_dir().map_err(err)?.join("libp2p");
+    let (running, info) = start_node(settings, data_dir, cache_dir, to_js).await?;
+    *state.running.lock().await = Some(running);
+    Ok(info)
+}
+
+async fn start_node(
+    settings: Libp2pSettings,
+    data_dir: PathBuf,
+    cache_dir: PathBuf,
+    to_js: JsChannel<InvokeResponseBody>,
+) -> Result<(Running, Libp2pInfo), String> {
     std::fs::create_dir_all(&data_dir).map_err(err)?;
     let keypair = load_or_create_keypair(&data_dir.join("identity.key"))?;
     let ledger_path = data_dir.join("ledger.json");
@@ -360,8 +370,7 @@ pub async fn libp2p_start(
     ];
 
     let info = Libp2pInfo { peer_id: node.peer_id().to_string(), addrs, warnings };
-    *state.running.lock().await = Some(Running { shared, tasks, listening: None, ledger_path });
-    Ok(info)
+    Ok((Running { shared, tasks, listening: None, ledger_path }, info))
 }
 
 fn is_loopback(addr: &Multiaddr) -> bool {
@@ -498,4 +507,109 @@ pub async fn libp2p_radio_leave(state: tauri::State<'_, Libp2pState>) -> Result<
         task.abort();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Two nodes in one process: channel framing (type byte, ids) and radio end to end.
+    use super::*;
+
+    enum Got {
+        Event(serde_json::Value),
+        Frame(u16, bool, Vec<u8>),
+    }
+
+    fn js_channel() -> (JsChannel<InvokeResponseBody>, mpsc::UnboundedReceiver<Got>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let channel = JsChannel::new(move |body| {
+            let got = match body {
+                InvokeResponseBody::Json(json) => Got::Event(serde_json::from_str(&json).unwrap()),
+                InvokeResponseBody::Raw(f) => Got::Frame(u16::from_be_bytes([f[0], f[1]]), f[2] == 1, f[3..].to_vec()),
+            };
+            let _ = tx.send(got);
+            Ok(())
+        });
+        (channel, rx)
+    }
+
+    async fn next<T>(rx: &mut mpsc::UnboundedReceiver<Got>, mut pick: impl FnMut(Got) -> Option<T>) -> T {
+        loop {
+            let got = tokio::time::timeout(Duration::from_secs(15), rx.recv()).await.expect("timed out").expect("closed");
+            if let Some(found) = pick(got) {
+                return found;
+            }
+        }
+    }
+
+    async fn node(name: &str) -> (Running, mpsc::UnboundedReceiver<Got>) {
+        let dir = std::env::temp_dir().join(format!("spore-libp2p-test-{}-{name}", std::process::id()));
+        let settings = Libp2pSettings { relays: vec![], relay_for_others: false, tor_fallback: false, onion_only: false };
+        let (to_js, rx) = js_channel();
+        let (running, _) = start_node(settings, dir.join("data"), dir.join("cache"), to_js).await.unwrap();
+        (running, rx)
+    }
+
+    #[test]
+    fn channels_keep_text_and_binary_apart_and_radio_plays() {
+        tauri::async_runtime::block_on(async {
+            let (a, _a_js) = node("a").await;
+            let (b, mut b_js) = node("b").await;
+            let (a, b) = (a.shared.clone(), b.shared.clone());
+            let b_addrs = b.node.listen_addrs().await.unwrap(); // loopback is fine here
+            a.node.dial(b.node.peer_id(), b_addrs.clone()).await.unwrap();
+
+            // A opens a channel; B learns of it with A's PeerId and the label.
+            let a_ch = a.adopt(a.node.open_channel(b.node.peer_id(), "spore-p2p:alice").await.unwrap());
+            let b_ch = next(&mut b_js, |g| match g {
+                Got::Event(e) if e["type"] == "channel" => {
+                    assert_eq!(e["label"], "spore-p2p:alice");
+                    assert_eq!(e["peer"], a.node.peer_id().to_string());
+                    Some(e["channel"].as_u64().unwrap() as u16)
+                }
+                _ => None,
+            })
+            .await;
+
+            // What libp2p_send does: a leading type byte, stripped again on the other side.
+            for (is_text, payload) in [(true, &b"{\"type\":\"request_file\"}"[..]), (false, &[0u8, 1, 2, 255][..])] {
+                let mut message = vec![is_text as u8];
+                message.extend_from_slice(payload);
+                a.writer(a_ch).unwrap().lock().await.as_mut().unwrap().send(&message).await.unwrap();
+                let (channel, text, data) = next(&mut b_js, |g| match g {
+                    Got::Frame(c, t, d) => Some((c, t, d)),
+                    _ => None,
+                })
+                .await;
+                assert_eq!((channel, text, data.as_slice()), (b_ch, is_text, payload));
+            }
+
+            // Radio: B broadcasts a 440 Hz tone, A tunes in and gets decoded PCM.
+            *b.broadcast.lock().unwrap() = Some(Broadcast {
+                encoder: opus::Encoder::new(OPUS_RATE, opus::Channels::Stereo, opus::Application::Audio).unwrap(),
+                pcm: Vec::new(),
+                listeners: Vec::new(),
+            });
+            let radio = a.node.open_channel(b.node.peer_id(), RADIO_LABEL).await.unwrap();
+            let (mut reader, _writer) = radio.split();
+            // Wait until B has registered us as a listener, then push 200 ms of audio.
+            while b.broadcast.lock().unwrap().as_ref().unwrap().listeners.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let tone = (0..OPUS_RATE as usize / 5).flat_map(|i| {
+                let v = ((i as f32 * 440.0 * std::f32::consts::TAU / OPUS_RATE as f32).sin() * 8000.0) as i16;
+                [v, v]
+            });
+            b.broadcast.lock().unwrap().as_mut().unwrap().push(tone).unwrap();
+            let mut decoder = opus::Decoder::new(OPUS_RATE, opus::Channels::Stereo).unwrap();
+            let mut pcm = vec![0i16; FRAME_SAMPLES * OPUS_CHANNELS];
+            let mut loud = 0;
+            for _ in 0..10 {
+                let packet = tokio::time::timeout(Duration::from_secs(5), reader.recv()).await.unwrap().unwrap().unwrap();
+                let n = decoder.decode(&packet, &mut pcm, false).unwrap();
+                assert_eq!(n, FRAME_SAMPLES);
+                loud += pcm.iter().filter(|s| s.abs() > 1000).count();
+            }
+            assert!(loud > 1000, "decoded audio should carry the tone");
+        });
+    }
 }

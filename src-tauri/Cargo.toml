@@ -31,7 +31,7 @@ bytes = "1.12.2"
 tokio = { version = "1", features = ["sync", "time"] }
 rtc = "0.21"
 opus = "0.4"
-libp2p-rtc = { git = "https://github.com/free-network/libp2p-rtc", rev = "6b5e17d018df5cd72cb77ca1dd23e02654212506", features = ["tor"] }
+libp2p-rtc = { git = "https://github.com/free-network/libp2p-rtc", rev = "c18c0cfde06660d93adc80bbe99a51163a3e1127", features = ["tor"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Same crate wry uses; needed to switch on WebRTC, which WebKitGTK ships disabled.
