@@ -133,7 +133,9 @@ struct Handler(Arc<Shared>);
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Handler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
-        debug!("peer {}: gathered candidate {}", self.0.peer, event.candidate);
+        // Not `{}`: webrtc-rs' Display runs the related address into the port.
+        let c = &event.candidate;
+        debug!("peer {}: gathered {} {} {}:{} (related {}:{})", self.0.peer, c.protocol, c.typ, c.address, c.port, c.related_address, c.related_port);
     }
 
     async fn on_ice_candidate_error(&self, e: RTCPeerConnectionIceErrorEvent) {
