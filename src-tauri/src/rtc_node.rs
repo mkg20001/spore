@@ -99,6 +99,16 @@ struct Asset {
     name: String,
     digest: Option<String>,
     browser_download_url: String,
+    updated_at: String,
+}
+
+/// The nightly build for this platform.
+struct Latest {
+    url: String,
+    /// Hex sha256 of the binary.
+    sha256: String,
+    /// When it was uploaded (ISO 8601).
+    built: String,
 }
 
 fn http() -> Result<reqwest::Client, String> {
@@ -106,8 +116,7 @@ fn http() -> Result<reqwest::Client, String> {
     reqwest::Client::builder().user_agent("spore").build().map_err(err)
 }
 
-/// The nightly asset for this platform: its download URL and hex sha256.
-async fn latest_asset(name: &str) -> Result<(String, String), String> {
+async fn latest_asset(name: &str) -> Result<Latest, String> {
     let release: Release = http()?
         .get(RELEASE_API)
         .timeout(CHECK_TIMEOUT)
@@ -125,10 +134,11 @@ async fn latest_asset(name: &str) -> Result<(String, String), String> {
         .and_then(|d| d.strip_prefix("sha256:"))
         .ok_or_else(|| format!("the nightly release lists no sha256 for {name}"))?
         .to_owned();
-    Ok((asset.browser_download_url, sha256))
+    Ok(Latest { url: asset.browser_download_url, sha256, built: asset.updated_at })
 }
 
-async fn download(url: &str, sha256: &str, dest: &Path) -> Result<(), String> {
+/// Downloads a build and checks it against the digest the release lists.
+async fn download(url: &str, sha256: &str) -> Result<Vec<u8>, String> {
     debug!("downloading {url}");
     let bytes = http()?
         .get(url)
@@ -144,15 +154,38 @@ async fn download(url: &str, sha256: &str, dest: &Path) -> Result<(), String> {
     if got != sha256 {
         return Err(format!("the downloaded rtc-node has sha256 {got}, but the release lists {sha256}"));
     }
-    // Write then rename, so a failed download never leaves a broken binary behind.
+    Ok(bytes.to_vec())
+}
+
+/// Installs a downloaded build. Write then rename, so a failure never leaves a broken binary.
+/// The old binary mustn't be running: Windows can't replace a running executable.
+fn install(dir: &Path, name: &str, bytes: &[u8], sha256: &str) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(err)?;
+    let dest = dir.join(name);
     let tmp = dest.with_extension("download");
-    std::fs::write(&tmp, &bytes).map_err(err)?;
+    std::fs::write(&tmp, bytes).map_err(err)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(err)?;
     }
-    std::fs::rename(&tmp, dest).map_err(err)
+    std::fs::rename(&tmp, &dest).map_err(err)?;
+    std::fs::write(digest_file(dir, name), sha256).map_err(err)?;
+    debug!("rtc-node updated to sha256 {sha256}");
+    Ok(())
+}
+
+fn digest_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.sha256"))
+}
+
+/// The installed build's sha256, if there is one.
+fn installed(dir: &Path, name: &str) -> Option<String> {
+    dir.join(name).exists().then(|| std::fs::read_to_string(digest_file(dir, name)).ok()).flatten()
+}
+
+fn bin_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_cache_dir().map_err(err)?.join("rtc-node"))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -167,16 +200,11 @@ async fn ensure_binary(dir: &Path, warnings: &mut Vec<String>) -> Result<PathBuf
         return Ok(path.into());
     }
     let name = asset_name()?;
-    std::fs::create_dir_all(dir).map_err(err)?;
     let bin = dir.join(name);
-    let digest_file = dir.join(format!("{name}.sha256"));
     match latest_asset(name).await {
-        Ok((url, sha256)) => {
-            let have = std::fs::read_to_string(&digest_file).ok();
-            if !bin.exists() || have.as_deref() != Some(sha256.as_str()) {
-                download(&url, &sha256, &bin).await?;
-                std::fs::write(&digest_file, &sha256).map_err(err)?;
-                debug!("rtc-node updated to sha256 {sha256}");
+        Ok(latest) => {
+            if installed(dir, name).as_deref() != Some(latest.sha256.as_str()) {
+                install(dir, name, &download(&latest.url, &latest.sha256).await?, &latest.sha256)?;
             }
         }
         Err(e) if bin.exists() => {
@@ -291,7 +319,7 @@ pub async fn rtc_node_start(
         let _ = old.child.kill().await;
     }
     let mut warnings = vec![];
-    let bin = ensure_binary(&app.path().app_cache_dir().map_err(err)?.join("rtc-node"), &mut warnings).await?;
+    let bin = ensure_binary(&bin_dir(&app)?, &mut warnings).await?;
     let started = spawn(&bin, &args).await?;
     let info = NodeInfo { url: started.url.clone(), warnings };
     *running = Some(started);
@@ -304,6 +332,48 @@ pub async fn rtc_node_stop(state: tauri::State<'_, RtcNodeState>) -> Result<(), 
         r.child.kill().await.map_err(err)?;
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheck {
+    /// sha256 of the installed build; null if none is installed yet.
+    installed: Option<String>,
+    latest: String,
+    /// When the latest build was published (ISO 8601).
+    latest_built: String,
+    available: bool,
+}
+
+/// Whether the nightly has a build we don't have.
+#[tauri::command]
+pub async fn rtc_node_check_update(app: AppHandle) -> Result<UpdateCheck, String> {
+    if std::env::var_os(OVERRIDE_ENV).is_some() {
+        return Err(format!("Spore runs the rtc-node {OVERRIDE_ENV} points at, so it doesn't update it"));
+    }
+    let name = asset_name()?;
+    let latest = latest_asset(name).await?;
+    let installed = installed(&bin_dir(&app)?, name);
+    let available = installed.as_deref() != Some(latest.sha256.as_str());
+    Ok(UpdateCheck { installed, latest: latest.sha256, latest_built: latest.built, available })
+}
+
+/// Installs the latest nightly and stops the running node; the webview then starts it again.
+#[tauri::command]
+pub async fn rtc_node_update(app: AppHandle, state: tauri::State<'_, RtcNodeState>) -> Result<(), String> {
+    if std::env::var_os(OVERRIDE_ENV).is_some() {
+        return Err(format!("Spore runs the rtc-node {OVERRIDE_ENV} points at, so it doesn't update it"));
+    }
+    let name = asset_name()?;
+    let latest = latest_asset(name).await?;
+    // Download while the old node keeps running, then swap: the node is down only briefly.
+    let bytes = download(&latest.url, &latest.sha256).await?;
+    let mut running = state.running.lock().await;
+    if let Some(mut old) = running.take() {
+        debug!("stopping rtc-node to update it");
+        let _ = old.child.kill().await;
+    }
+    install(&bin_dir(&app)?, name, &bytes, &latest.sha256)
 }
 
 /// Our radio broadcast's Opus encoder, fed PCM from the webview.

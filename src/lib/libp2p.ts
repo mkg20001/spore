@@ -61,6 +61,15 @@ export interface Libp2pInfo {
 
 export type ConnectionKind = { type: 'direct' } | { type: 'relayed'; relay: string } | { type: 'tor' };
 
+/** Whether libp2p-rtc's nightly has an rtc-node build we don't have (sha256 digests). */
+export interface RuntimeUpdate {
+  installed: string | null;
+  latest: string;
+  /** When the latest build was published (ISO 8601). */
+  latestBuilt: string;
+  available: boolean;
+}
+
 /** rtc-node's `status`: what the network view draws. */
 export interface Libp2pStatus {
   peer_id: string;
@@ -163,6 +172,19 @@ class Libp2pLink {
     this.broadcast = null;
     if (started) (await started.catch(() => null))?.node.close();
     await invoke('rtc_node_stop');
+  }
+
+  checkRuntimeUpdate(): Promise<RuntimeUpdate> {
+    return invoke<RuntimeUpdate>('rtc_node_check_update');
+  }
+
+  /** Installs the latest rtc-node and restarts on it. Open channels and radio end. */
+  async updateRuntime(): Promise<Libp2pInfo> {
+    await invoke('rtc_node_update'); // stops the old node
+    const old = this.started;
+    this.started = null;
+    if (old) (await old.catch(() => null))?.node.close();
+    return this.start();
   }
 
   /** The node's connections and traffic; null if it isn't running. */
