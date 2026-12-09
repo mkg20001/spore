@@ -70,11 +70,10 @@ export const AudioPlayerBar: FC<AudioPlayerBarProps> = ({
     }
   }, [isPlaying]);
 
-  // Spore Radio's broadcast stream comes from a second, muted, hidden <audio> element that mirrors the docked
-  // player, decoded through its own Web Audio graph — never the docked player's own element. Tauri serves local
-  // files from a different origin (asset.localhost) than the app page, so wrapping an element playing from there
-  // in a MediaElementSourceNode taints it silent, by spec, for Web Audio purposes; wrapping the docked player
-  // itself silenced ordinary local playback too, since it only plays through that (silent) graph from then on.
+  // Spore Radio's broadcast stream comes from a second, hidden <audio> element that mirrors the docked player,
+  // decoded through its own Web Audio graph — never the docked player's own element: once wrapped in a
+  // MediaElementSourceNode an element plays only through that graph, so wrapping the docked player would route
+  // ordinary local playback through it too.
   const broadcastAudioRef = useRef<HTMLAudioElement | null>(null);
   const broadcastWired = useRef(false);
   useEffect(() => {
@@ -156,7 +155,10 @@ export const AudioPlayerBar: FC<AudioPlayerBarProps> = ({
           else onTogglePlay();
         }}
       />
-      {onBroadcastStreamReady && <audio ref={broadcastAudioRef} muted preload="auto" />}
+      {/* crossOrigin: asset.localhost is another origin, and without CORS Web Audio reads it as silence.
+          Not muted: a muted element feeds its MediaElementSource zeros; it's inaudible anyway, since its
+          source goes only to the MediaStream destination. */}
+      {onBroadcastStreamReady && <audio ref={broadcastAudioRef} crossOrigin="anonymous" preload="auto" />}
 
       {/* Track Info */}
       <div className="flex items-center gap-3 w-1/4 min-w-[200px]">
