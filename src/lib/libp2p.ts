@@ -1,11 +1,19 @@
-// libp2p mode (src-tauri/src/libp2p_link.rs): one libp2p-rtc node per app. Peers find each other in
-// the libp2p directory contract and connect directly, through a relay, or over Tor; channels look
-// like RTCDataChannels to the rest of the app. Radio is Opus over a libp2p channel.
-import { Channel, invoke } from '@tauri-apps/api/core';
+// libp2p mode: Spore runs rtc-node (free-network/libp2p-rtc; src-tauri/src/rtc_node.rs fetches and
+// starts it) and drives it over its WebSocket. Peers find each other by libp2p PeerId; a hint (their
+// signed addresses) speeds that up. Channels look like RTCDataChannels to the rest of the app.
+// Radio is Opus over a channel, en/decoded in Rust.
+import { invoke } from '@tauri-apps/api/core';
 import { ChannelTransport, RustDataChannel, startPcmPlayback, tapPcm } from './rtc';
+import { RtcChannel, RtcNode } from './rtcNode';
+
+/** Spore's data channels. The opener's first message is the channel's label; after that every
+ * message has a leading type byte (1 text, 0 binary), since channels don't tell them apart. */
+const P2P_PROTOCOL = '/spore/p2p/1';
+/** Radio: listeners open it to the broadcaster, who sends one Opus packet per message. */
+const RADIO_PROTOCOL = '/spore/radio/1';
 
 export interface Libp2pSettings {
-  /** Relay multiaddrs ending in /p2p/<id>; we reserve a slot so peers behind NAT can reach us. */
+  /** Relay multiaddrs ending in /p2p/<id> to start from; the node picks relays to reserve on. */
   relays: string[];
   /** Relay (metered) for other peers when we're publicly reachable. */
   relayForOthers: boolean;
@@ -18,8 +26,7 @@ export interface Libp2pSettings {
 const SETTINGS_KEY = 'spore_libp2p_settings';
 /**
  * Public relay run by free-network (free-network/nixos-infra, host freenet-prod-mkg). Its identity
- * is persistent, so this address is stable. QUIC only: one reservation per relay is enough, and
- * QUIC reuses the port mapping hole punching relies on.
+ * is persistent, so this address is stable. It's also rtc-node's built-in bootstrap relay.
  */
 export const DEFAULT_RELAYS = [
   '/ip4/65.21.82.174/udp/4001/quic-v1/p2p/12D3KooWSmjaPQihdewZJfqxdDP2GMBmgSZrWw3SVwX2yKdy7USt',
@@ -47,41 +54,24 @@ export function setLibp2pSettings(settings: Libp2pSettings): void {
 export interface Libp2pInfo {
   /** Our libp2p PeerId. */
   peerId: string;
-  /** Addresses to publish: listen, relay-circuit and onion addresses. */
-  addrs: string[];
+  /** Our signed addresses (`rtc1.…`) as of startup; `libp2p.hint` has the current one. */
+  hint: string;
   warnings: string[];
 }
 
 export type ConnectionKind = { type: 'direct' } | { type: 'relayed'; relay: string } | { type: 'tor' };
 
-/** A snapshot of the node (libp2p_status): what the network view draws. */
+/** rtc-node's `status`: what the network view draws. */
 export interface Libp2pStatus {
   peer_id: string;
-  connections: { peer: string; addr: string; kind: ConnectionKind }[];
+  connections: { peer: string; addr: string; kind: ConnectionKind; rtt_ms: number | null }[];
   /** Relays we hold a reservation on. */
   reservations: string[];
   /** Channel bytes per peer since the node started. */
   traffic: Record<string, { sent: number; received: number }>;
-  /** Credit balance per peer (mostly relays): positive if it gave us more than we gave it. */
-  balances: Record<string, number>;
 }
 
-type ToJs =
-  | { type: 'channel'; channel: number; peer: string; label: string }
-  | { type: 'close'; channel: number }
-  | { type: 'connected'; peer: string; relayed: boolean; addr: string }
-  | { type: 'disconnected'; peer: string }
-  | { type: 'holePunched'; peer: string }
-  | { type: 'radioEnded' };
-
-/** Frames on this channel id carry decoded radio audio (AUDIO_FRAME_CHANNEL in rtc.rs). */
-const AUDIO_FRAME_CHANNEL = 0xffff;
-
-const transport: ChannelTransport = {
-  send: (channel, bytes, isText) =>
-    invoke('libp2p_send', bytes, { headers: { channel: String(channel), text: isText ? '1' : '0' } }),
-  close: (channel) => invoke('libp2p_close_channel', { channel }),
-};
+const decoder = new TextDecoder();
 
 /** A connection-state-shaped handle for radio sessions, so the radio UI treats both backends alike. */
 export class Libp2pRadioSession extends EventTarget {
@@ -101,72 +91,141 @@ export class Libp2pRadioSession extends EventTarget {
 }
 
 class Libp2pLink {
-  private info: Promise<Libp2pInfo> | null = null;
-  private readonly channels = new Map<number, RustDataChannel>();
+  private started: Promise<{ node: RtcNode; info: Libp2pInfo }> | null = null;
+  private readonly channels = new Map<number, RtcChannel>();
   /** Called for channels remote peers open. */
   onChannel: ((dc: RTCDataChannel, peer: string, label: string) => void) | null = null;
-  private player: {
-    ctx: AudioContext;
-    push: (pcm: Int16Array) => void;
-    session: Libp2pRadioSession;
-    frames: number;
+  private player: { ctx: AudioContext; session: Libp2pRadioSession; channel: RtcChannel | null } | null = null;
+  private broadcast: {
+    users: number;
+    stopTap: () => void;
+    ready: Promise<unknown>;
+    listeners: Set<RtcChannel>;
   } | null = null;
-  private broadcast: { users: number; stopTap: () => void; ready: Promise<unknown> } | null = null;
 
-  /** Starts the node (once; later calls return the same info). */
+  private readonly transport: ChannelTransport = {
+    send: (id, bytes, isText) => {
+      const channel = this.channels.get(id);
+      if (!channel) return Promise.reject(new Error(`Channel ${id} is closed`));
+      const message = new Uint8Array(1 + bytes.byteLength);
+      message[0] = isText ? 1 : 0;
+      message.set(bytes, 1);
+      return channel.write(message);
+    },
+    close: async (id) => this.channels.get(id)?.close(),
+  };
+
+  /** Starts rtc-node and connects to it (once; later calls return the same info). */
   start(): Promise<Libp2pInfo> {
-    if (!this.info) {
-      const toJs = new Channel<ArrayBuffer | ToJs>();
-      toJs.onmessage = (msg) => (msg instanceof ArrayBuffer ? this.onFrame(msg) : this.onEvent(msg));
-      this.info = invoke<Libp2pInfo>('libp2p_start', { settings: getLibp2pSettings(), toJs }).catch((err) => {
-        this.info = null;
+    if (!this.started) {
+      this.started = this.launch().catch((err) => {
+        this.started = null;
         throw err;
       });
-      void this.info.then((info) => {
-        for (const warning of info.warnings) console.warn('[libp2p]', warning);
-      });
     }
-    return this.info;
+    return this.started.then(({ info }) => info);
+  }
+
+  /** Our current hint: it changes as relays and addresses do. */
+  get hint(): Promise<string> {
+    return this.started ? this.started.then(({ node }) => node.hint) : this.start().then((info) => info.hint);
+  }
+
+  private async launch(): Promise<{ node: RtcNode; info: Libp2pInfo }> {
+    const { url, warnings } = await invoke<{ url: string; warnings: string[] }>('rtc_node_start', {
+      settings: getLibp2pSettings(),
+      origin: window.location.origin,
+    });
+    for (const warning of warnings) console.warn('[libp2p]', warning);
+    const node = await RtcNode.connect(url);
+    node.addEventListener('close', () => {
+      console.warn('[libp2p] connection to rtc-node closed');
+      this.started = null; // the next start() reconnects (or restarts the node)
+      this.player?.session.setState('disconnected');
+    });
+    node.addEventListener('node', (e) => console.debug('[libp2p]', (e as CustomEvent).detail));
+    await node.register(P2P_PROTOCOL, (channel) => this.onIncoming(channel));
+    await node.register(RADIO_PROTOCOL, (channel) => this.onListener(channel));
+    console.info(`[libp2p] rtc-node ${node.peerId} ready`);
+    return { node, info: { peerId: node.peerId, hint: node.hint, warnings } };
+  }
+
+  private async node(): Promise<RtcNode> {
+    await this.start();
+    return (await this.started!).node;
   }
 
   async stop(): Promise<void> {
-    if (!this.info) return;
-    this.info = null;
-    for (const dc of this.channels.values()) dc.setState('closed');
-    this.channels.clear();
+    const started = this.started;
+    this.started = null;
     this.stopPlayer();
     this.broadcast?.stopTap();
     this.broadcast = null;
-    await invoke('libp2p_stop');
+    if (started) (await started.catch(() => null))?.node.close();
+    await invoke('rtc_node_stop');
   }
 
   /** The node's connections and traffic; null if it isn't running. */
   async status(): Promise<Libp2pStatus | null> {
-    if (!this.info) return null;
-    await this.info;
-    return invoke<Libp2pStatus>('libp2p_status');
+    if (!this.started) return null;
+    return (await this.node()).status<Libp2pStatus>();
   }
 
-  /** Restarts with the current settings, e.g. after they changed. */
-  async restart(): Promise<Libp2pInfo> {
-    await this.stop();
-    return this.start();
+  /** Opens a channel to `peer` (a libp2p PeerId); `hint` is optional. */
+  async connect(peer: string, hint: string | undefined, label: string): Promise<RTCDataChannel> {
+    const channel = await (await this.node()).open(peer, P2P_PROTOCOL, { hint });
+    await channel.write(label);
+    return this.adopt(channel, label);
   }
 
-  /** Dials `peer` (a libp2p PeerId) and opens a channel to it. */
-  async connect(peer: string, addrs: string[], label: string): Promise<RTCDataChannel> {
-    await this.start();
-    await invoke('libp2p_dial', { peer, addrs });
-    const id = await invoke<number>('libp2p_open_channel', { peer, label });
-    return this.adopt(id, label);
-  }
-
-  private adopt(id: number, label: string): RTCDataChannel {
-    const dc = new RustDataChannel(label, transport);
-    dc.bind(id);
-    this.channels.set(id, dc);
+  private adopt(channel: RtcChannel, label: string): RTCDataChannel {
+    const dc = new RustDataChannel(label, this.transport);
+    dc.bind(channel.id);
+    this.channels.set(channel.id, channel);
+    channel.addEventListener('message', (e) => {
+      const bytes = (e as CustomEvent<Uint8Array>).detail;
+      if (!bytes.length) return console.warn(`[libp2p] dropping a message without a type byte from ${channel.peer}`);
+      const payload = bytes.slice(1);
+      dc.deliver(bytes[0] === 1 ? decoder.decode(payload) : payload.buffer);
+    });
+    // The peer is done with it: so are we (data channels don't half-close).
+    channel.addEventListener('eof', () => channel.close());
+    channel.addEventListener('closed', (e) => {
+      const error = (e as CustomEvent).detail;
+      if (error) console.warn(`[libp2p] channel to ${channel.peer} closed: ${error.code}: ${error.message}`);
+      this.channels.delete(channel.id);
+      dc.setState('closed');
+    });
     dc.setState('open');
     return dc as unknown as RTCDataChannel;
+  }
+
+  /** A peer opened a data channel: its first message is the label. */
+  private onIncoming(channel: RtcChannel) {
+    channel.addEventListener(
+      'message',
+      (e) => {
+        const label = decoder.decode((e as CustomEvent<Uint8Array>).detail);
+        if (!this.onChannel) return channel.reset();
+        this.onChannel(this.adopt(channel, label), channel.peer, label);
+      },
+      { once: true }
+    );
+  }
+
+  /** A listener tuned in to our radio. */
+  private onListener(channel: RtcChannel) {
+    const broadcast = this.broadcast;
+    if (!broadcast) {
+      console.info(`[libp2p] radio: ${channel.peer} tried to tune in, but we're not broadcasting`);
+      return channel.reset();
+    }
+    broadcast.listeners.add(channel);
+    console.info(`[libp2p] radio: ${channel.peer} tuned in (${broadcast.listeners.size} listening)`);
+    channel.addEventListener('closed', () => {
+      broadcast.listeners.delete(channel);
+      console.info(`[libp2p] radio: ${channel.peer} left`);
+    });
   }
 
   /**
@@ -176,18 +235,31 @@ class Libp2pLink {
    */
   acquireBroadcast(stream: MediaStream): Promise<() => void> {
     if (!this.broadcast) {
-      const ready = this.start().then(() => invoke('libp2p_radio_start'));
+      const ready = this.start().then(() => invoke('radio_encode_start'));
+      const listeners = new Set<RtcChannel>();
       // PCM taken before the node is ready waits for it, in order.
-      const stopTap = tapPcm(stream, (pcm) => ready.then(() => invoke('libp2p_radio_push', pcm)));
-      this.broadcast = { users: 0, stopTap, ready };
+      const stopTap = tapPcm(stream, async (pcm) => {
+        await ready;
+        const packets = new Uint8Array(await invoke<ArrayBuffer>('radio_encode', pcm));
+        const view = new DataView(packets.buffer);
+        for (let at = 0; at < packets.length; ) {
+          const len = view.getUint16(at);
+          const packet = packets.subarray(at + 2, at + 2 + len);
+          at += 2 + len;
+          // A listener without credit is behind: drop this packet for them (live audio).
+          for (const listener of listeners) listener.send(packet);
+        }
+      });
+      this.broadcast = { users: 0, stopTap, ready, listeners };
     }
     const broadcast = this.broadcast;
     broadcast.users++;
     const release = () => {
       if (this.broadcast !== broadcast || --broadcast.users > 0) return;
       broadcast.stopTap();
+      for (const listener of broadcast.listeners) listener.close();
       this.broadcast = null;
-      void invoke('libp2p_radio_stop').catch((e) => console.error('[libp2p] stopping the broadcast failed:', e));
+      void invoke('radio_encode_stop').catch((e) => console.error('[libp2p] stopping the broadcast failed:', e));
     };
     return broadcast.ready.then(
       () => release,
@@ -202,58 +274,47 @@ class Libp2pLink {
    * Tunes in to a broadcaster; resolves to the playing audio. Call it from the click handler: the
    * playback AudioContext is created before the first await (see acquireBroadcast).
    */
-  async listenRadio(peer: string, addrs: string[]): Promise<{ session: Libp2pRadioSession; stream: MediaStream }> {
+  async listenRadio(peer: string, hint?: string): Promise<{ session: Libp2pRadioSession; stream: MediaStream }> {
     this.stopPlayer();
     const { ctx, pcm, stream } = startPcmPlayback();
-    const session = new Libp2pRadioSession(() => {
-      this.stopPlayer();
-      void invoke('libp2p_radio_leave');
-    });
-    this.player = { ctx, push: (frame) => pcm.push(frame), session, frames: 0 };
+    const session = new Libp2pRadioSession(() => this.stopPlayer());
+    const player: NonNullable<typeof this.player> = { ctx, session, channel: null };
+    this.player = player;
     try {
-      await this.start();
-      await invoke('libp2p_radio_listen', { peer, addrs });
+      const node = await this.node();
+      await invoke('radio_decode_reset');
+      player.channel = await node.open(peer, RADIO_PROTOCOL, { hint });
     } catch (err) {
       this.stopPlayer();
       throw err;
     }
+    if (this.player !== player) {
+      player.channel.reset(); // stopped while connecting
+      return { session, stream };
+    }
+    let packets = 0;
+    let decoding: Promise<unknown> = Promise.resolve();
+    player.channel.addEventListener('message', (e) => {
+      const packet = (e as CustomEvent<Uint8Array>).detail;
+      if (packets++ === 0) console.info(`[libp2p] radio: first packet, context ${ctx.state}`);
+      decoding = decoding
+        .then(() => invoke<ArrayBuffer>('radio_decode', packet))
+        .then((frame) => this.player === player && pcm.push(new Int16Array(frame)))
+        .catch((err) => console.error('[libp2p] dropping an undecodable radio packet:', err));
+    });
+    const ended = () => {
+      console.info(`[libp2p] radio: ${peer}'s broadcast ended after ${packets} packets`);
+      session.setState('disconnected');
+    };
+    player.channel.addEventListener('eof', ended);
+    player.channel.addEventListener('closed', ended);
     return { session, stream };
   }
 
   private stopPlayer() {
     void this.player?.ctx.close();
+    this.player?.channel?.reset();
     this.player = null;
-  }
-
-  private onEvent(ev: ToJs) {
-    switch (ev.type) {
-      case 'channel':
-        this.onChannel?.(this.adopt(ev.channel, ev.label), ev.peer, ev.label);
-        break;
-      case 'close':
-        this.channels.get(ev.channel)?.setState('closed');
-        this.channels.delete(ev.channel);
-        break;
-      case 'radioEnded':
-        this.player?.session.setState('disconnected');
-        break;
-      default:
-        console.debug('[libp2p]', ev);
-    }
-  }
-
-  /** Raw frame from Rust: [channel u16 BE][is_text u8][payload]. */
-  private onFrame(buf: ArrayBuffer) {
-    const view = new DataView(buf);
-    const channel = view.getUint16(0);
-    if (channel === AUDIO_FRAME_CHANNEL) {
-      if (!this.player) return;
-      if (this.player.frames++ === 0) console.info(`[libp2p] radio: first audio frame, context ${this.player.ctx.state}`);
-      this.player.push(new Int16Array(buf.slice(3)));
-      return;
-    }
-    const payload = buf.slice(3);
-    this.channels.get(channel)?.deliver(view.getUint8(2) === 1 ? new TextDecoder().decode(payload) : payload);
   }
 }
 
@@ -264,14 +325,14 @@ const INVITE_PREFIX = 'lp2p:';
 
 export const isLibp2pInvite = (code: string): boolean => code.trim().startsWith(INVITE_PREFIX);
 
-export function encodeLibp2pInvite(info: Libp2pInfo): string {
-  return INVITE_PREFIX + btoa(JSON.stringify({ peer: info.peerId, addrs: info.addrs }));
+export function encodeLibp2pInvite(peer: string, hint: string): string {
+  return INVITE_PREFIX + btoa(JSON.stringify({ peer, hint }));
 }
 
-export function decodeLibp2pInvite(code: string): { peer: string; addrs: string[] } {
-  const parsed = JSON.parse(atob(code.trim().slice(INVITE_PREFIX.length))) as { peer?: unknown; addrs?: unknown };
-  if (typeof parsed.peer !== 'string' || !Array.isArray(parsed.addrs) || !parsed.addrs.every((a) => typeof a === 'string')) {
+export function decodeLibp2pInvite(code: string): { peer: string; hint?: string } {
+  const parsed = JSON.parse(atob(code.trim().slice(INVITE_PREFIX.length))) as { peer?: unknown; hint?: unknown };
+  if (typeof parsed.peer !== 'string' || (parsed.hint !== undefined && typeof parsed.hint !== 'string')) {
     throw new Error('That libp2p invite code is malformed');
   }
-  return { peer: parsed.peer, addrs: parsed.addrs as string[] };
+  return { peer: parsed.peer, hint: parsed.hint as string | undefined };
 }

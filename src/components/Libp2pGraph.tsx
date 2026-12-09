@@ -106,7 +106,6 @@ export const Libp2pGraph: FC = () => {
 
         {relays.map((id) => {
           const p = relayPos.get(id)!;
-          const balance = status.balances[id];
           return (
             <g key={`rn-${id}`}>
               <rect x={p.x - 9} y={p.y - 9} width={18} height={18} rx={3} fill="#262626" stroke="#fbbf24" />
@@ -115,9 +114,7 @@ export const Libp2pGraph: FC = () => {
                 {status.reservations.includes(id) ? ' · slot reserved' : ''}
               </text>
               <text x={p.x} y={p.y + 22} textAnchor="middle" className="fill-neutral-500 text-[9px]">
-                {[traffic(id), balance ? `credit ${balance > 0 ? '+' : '−'}${formatBytes(Math.abs(balance))}` : '']
-                  .filter(Boolean)
-                  .join(' · ')}
+                {traffic(id)}
               </text>
             </g>
           );

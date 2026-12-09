@@ -23,11 +23,7 @@
 
           cargoRoot = "src-tauri";
           buildAndTestSubdir = "src-tauri";
-          cargoLock = {
-            lockFile = ./src-tauri/Cargo.lock;
-            # Git dependencies need their source hash pinned; update with the rev in Cargo.toml.
-            outputHashes."libp2p-rtc-0.1.0" = "sha256-VZWRfeAb7eU4CLxwaxrUd8z+omzcLOs/f3c8PfI3930=";
-          };
+          cargoLock.lockFile = ./src-tauri/Cargo.lock;
 
           npmDeps = pkgs.fetchNpmDeps {
             inherit (finalAttrs) src;
@@ -46,11 +42,8 @@
           dontUseCmakeConfigure = true;
 
           # Network tests run in the dev shell (cargo test) instead: the build sandbox has only
-          # loopback, where webrtc-rs can't create a peer, and no resolver config for libp2p's DNS.
-          checkFlags = [
-            "--skip=rtc::tests"
-            "--skip=libp2p_link::tests"
-          ];
+          # loopback, where webrtc-rs can't create a peer.
+          checkFlags = [ "--skip=rtc::tests" ];
 
           buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxLibs;
 

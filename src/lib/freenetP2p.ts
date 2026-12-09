@@ -52,13 +52,27 @@ export interface PeerInfo {
 
 export interface Libp2pInfo {
   libp2p_id: string;
+  /** rtc-node's hint (`rtc1.…`), in pieces: the contract caps each entry at MAX_ADDR_LEN. */
   addrs: string[];
 }
 
-/** Max addresses per peer, as enforced by the contract. */
+/** The contract's limits on `addrs`: at most 16 entries of at most 512 characters. */
 const LIBP2P_MAX_ADDRS = 16;
+const LIBP2P_MAX_ADDR_LEN = 512;
 /** Our libp2p info once libp2p mode is up; included whenever we publish our peer entry. */
 let ourLibp2p: Libp2pInfo | null = null;
+
+function libp2pEntry(peerId: string, hint: string): Libp2pInfo {
+  const pieces = hint.match(new RegExp(`.{1,${LIBP2P_MAX_ADDR_LEN}}`, "g")) ?? [];
+  // Too long to publish: peers find us by PeerId alone, just more slowly.
+  return { libp2p_id: peerId, addrs: pieces.length <= LIBP2P_MAX_ADDRS ? pieces : [] };
+}
+
+/** The hint a directory entry carries, if it's one from rtc-node (older entries list multiaddrs). */
+function entryHint(entry: Libp2pInfo): string | undefined {
+  const hint = entry.addrs.join("");
+  return hint.startsWith("rtc1.") ? hint : undefined;
+}
 
 function peerEntry(peerId: string, username: string, shares: Track[], ts: number): PeerInfo {
   const capped = shares.slice(0, 2000);
@@ -604,16 +618,16 @@ export class FreenetP2pNode {
     };
     try {
       const info = await libp2p.start();
-      ourLibp2p = { libp2p_id: info.peerId, addrs: info.addrs.slice(0, LIBP2P_MAX_ADDRS) };
-      const publish = () => {
+      const publish = async () => {
+        ourLibp2p = libp2pEntry(info.peerId, await libp2p.hint);
         if (!this.api || this.stopped) return;
         const entry = peerEntry(this.myPeerId, getStoredUsername(), this.getShares(), Date.now());
         void putOrUpdate(this.api, DIRECTORY_ROOM_ID, { peers: { [this.myPeerId]: entry } }).catch((err) =>
           console.warn("[Spore P2P] publishing our libp2p addresses failed:", err)
         );
       };
-      publish();
-      this.libp2pTimer = setInterval(publish, LIBP2P_REPUBLISH_MS);
+      await publish();
+      this.libp2pTimer = setInterval(() => void publish(), LIBP2P_REPUBLISH_MS);
     } catch (err) {
       console.warn("[Spore P2P] libp2p mode failed to start; connections use WebRTC:", err);
     }
@@ -913,7 +927,7 @@ export class FreenetP2pNode {
       const entry = await this.libp2pInfoOf(targetPeerId);
       if (entry) {
         try {
-          const dc = await libp2p.connect(entry.libp2p_id, entry.addrs, LIBP2P_CHANNEL_PREFIX + this.myPeerId);
+          const dc = await libp2p.connect(entry.libp2p_id, entryHint(entry), LIBP2P_CHANNEL_PREFIX + this.myPeerId);
           this.wireDataChannel(targetPeerId, { close: () => dc.close() }, dc);
           return dc;
         } catch (err) {
