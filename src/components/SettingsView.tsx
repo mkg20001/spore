@@ -56,8 +56,8 @@ const Libp2pSection: FC = () => {
           className={`${inputClass} w-full text-[11px] resize-y`}
         />
         <span className="block text-[11px] text-neutral-500 font-sans">
-          We keep a slot on these so peers can reach us when we're behind a NAT. The default is free-network's
-          public relay.
+          The node starts from these and reserves slots on relays so peers can reach us behind a NAT. The
+          default is free-network's public relay.
         </span>
       </label>
       {toggle(
@@ -91,9 +91,9 @@ const Libp2pSection: FC = () => {
             <p>
               PeerId: <span className="text-neutral-300">{info.peerId}</span>
             </p>
-            {info.addrs.map((a) => (
-              <p key={a}>{a}</p>
-            ))}
+            <p>
+              Hint: <span className="text-neutral-400">{info.hint}</span>
+            </p>
             {info.warnings.map((w) => (
               <p key={w} className="text-amber-400">
                 {w}

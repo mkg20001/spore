@@ -49,7 +49,8 @@ export async function createRadioOffer(stream: MediaStream): Promise<{ pc: RTCPe
   if (usingLibp2p()) {
     const release = await libp2p.acquireBroadcast(stream);
     const session = new Libp2pRadioSession(release);
-    return { pc: session as unknown as RTCPeerConnection, inviteCode: encodeLibp2pInvite(await libp2p.start()) };
+    const { peerId } = await libp2p.start();
+    return { pc: session as unknown as RTCPeerConnection, inviteCode: encodeLibp2pInvite(peerId, await libp2p.hint) };
   }
   const pc = createPeerConnection(RTC_CONFIG);
   for (const track of stream.getTracks()) pc.addTrack(track, stream);
@@ -71,8 +72,8 @@ export async function joinRadioOffer(
   inviteCode: string
 ): Promise<{ pc: RTCPeerConnection; answerCode: string; remoteStream: Promise<MediaStream> }> {
   if (isLibp2pInvite(inviteCode)) {
-    const { peer, addrs } = decodeLibp2pInvite(inviteCode);
-    const { session, stream } = await libp2p.listenRadio(peer, addrs);
+    const { peer, hint } = decodeLibp2pInvite(inviteCode);
+    const { session, stream } = await libp2p.listenRadio(peer, hint);
     return { pc: session as unknown as RTCPeerConnection, answerCode: "", remoteStream: Promise.resolve(stream) };
   }
   const pc = createPeerConnection(RTC_CONFIG);

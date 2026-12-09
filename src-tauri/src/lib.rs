@@ -1,6 +1,6 @@
 mod contract_pointer;
-mod libp2p_link;
 mod rtc;
+mod rtc_node;
 mod scanner;
 mod transfers;
 mod ws_proxy;
@@ -175,13 +175,12 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     allow_asset_media();
 
-    // libp2p-rtc (and libp2p, Arti) log through `tracing`. RUST_LOG overrides the default, e.g.
-    // RUST_LOG=info,libp2p_rtc=trace,libp2p_dcutr=debug,libp2p_relay=debug. webrtc-rs (`rtc`) is
-    // held to errors by default: it warns on every early ICE packet, which is routine.
+    // webrtc-rs logs through `tracing`; RUST_LOG overrides the default. It's held to errors by
+    // default: it warns on every early ICE packet, which is routine.
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,rtc=error,libp2p_rtc=debug")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,rtc=error")),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -189,7 +188,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(rtc::RtcState::default())
-        .manage(libp2p_link::Libp2pState::default())
+        .manage(rtc_node::RtcNodeState::default())
         .setup(|app| {
             #[cfg(target_os = "linux")]
             if let Some(window) = app.get_webview_window("main") {
@@ -223,20 +222,20 @@ pub fn run() {
             rtc::rtc_add_audio_track,
             rtc::rtc_audio_push,
             rtc::rtc_audio_source_close,
-            libp2p_link::libp2p_start,
-            libp2p_link::libp2p_stop,
-            libp2p_link::libp2p_status,
-            libp2p_link::libp2p_dial,
-            libp2p_link::libp2p_open_channel,
-            libp2p_link::libp2p_send,
-            libp2p_link::libp2p_close_channel,
-            libp2p_link::libp2p_radio_start,
-            libp2p_link::libp2p_radio_push,
-            libp2p_link::libp2p_radio_stop,
-            libp2p_link::libp2p_radio_listen,
-            libp2p_link::libp2p_radio_leave,
+            rtc_node::rtc_node_start,
+            rtc_node::rtc_node_stop,
+            rtc_node::radio_encode_start,
+            rtc_node::radio_encode,
+            rtc_node::radio_encode_stop,
+            rtc_node::radio_decode,
+            rtc_node::radio_decode_reset,
             contract_pointer::verify_contract_pointer
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<rtc_node::RtcNodeState>().kill();
+            }
+        });
 }
