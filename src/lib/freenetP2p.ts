@@ -27,6 +27,11 @@ const DIRECTORY_ROOM_ID = "spore-p2p-directory-v1";
 /** libp2p channels carry the opener's Spore peer id in their label (checked against the directory). */
 const LIBP2P_CHANNEL_PREFIX = "spore-p2p:";
 const LIBP2P_REPUBLISH_MS = 5 * 60_000;
+/** We refresh our directory entry's `ts` this often while running, so peers can tell we're online. */
+const PRESENCE_MS = 2 * 60_000;
+/** Peers whose entry is older than this count as offline: search hides their tracks. Leaves room for
+ * Freenet propagation, clock skew and libp2p-mode clients that only republish every 5 minutes. */
+const ONLINE_WINDOW_MS = 10 * 60_000;
 const REQUEST_TIMEOUT_MS = 25_000;
 const CHUNK_SIZE = 32 * 1024; // 32 KB per WebRTC DataChannel message
 const MAX_BUFFERED_AMOUNT = 512 * 1024; // 512 KB backpressure cap
@@ -404,7 +409,10 @@ export async function fetchNetworkCatalogs(
   try {
     const { key: dirKey } = await p2pContractKey(DIRECTORY_ROOM_ID);
     const dirState = (await getOrNull(api, dirKey)) || emptyState();
-    const peers = Object.values(dirState.peers).sort((a, b) => b.ts - a.ts);
+    const now = Date.now();
+    const peers = Object.values(dirState.peers)
+      .filter((p) => p.peer_id === myPeerId || now - p.ts < ONLINE_WINDOW_MS)
+      .sort((a, b) => b.ts - a.ts);
 
     const results: SearchResult[] = [];
     for (const peer of peers) {
@@ -535,6 +543,7 @@ export class FreenetP2pNode {
   /** `pc` is the RTCPeerConnection, or for libp2p channels just something that closes the channel. */
   private peerChannels = new Map<string, { pc: { close(): void }; dc: RTCDataChannel }>();
   private libp2pTimer: ReturnType<typeof setInterval> | null = null;
+  private presenceTimer: ReturnType<typeof setInterval> | null = null;
   /** Latest directory state, for looking up peers' libp2p info. */
   private directory: SporeP2pState | null = null;
   private handledIncomingSignals = new Set<string>();
@@ -595,6 +604,16 @@ export class FreenetP2pNode {
       });
     }, 3000);
 
+    const announce = () => {
+      if (!this.api || this.stopped) return;
+      const entry = peerEntry(this.myPeerId, getStoredUsername(), this.getShares(), Date.now());
+      void putOrUpdate(this.api, DIRECTORY_ROOM_ID, { peers: { [this.myPeerId]: entry } }).catch((err) =>
+        console.warn("[Spore P2P] announcing presence failed:", err)
+      );
+    };
+    announce();
+    this.presenceTimer = setInterval(announce, PRESENCE_MS);
+
     if (usingLibp2p()) void this.startLibp2p();
   }
 
@@ -642,6 +661,10 @@ export class FreenetP2pNode {
     if (this.libp2pTimer) {
       clearInterval(this.libp2pTimer);
       this.libp2pTimer = null;
+    }
+    if (this.presenceTimer) {
+      clearInterval(this.presenceTimer);
+      this.presenceTimer = null;
     }
     libp2p.onChannel = null; // the node itself keeps running (radio may use it)
     for (const { pc, dc } of this.peerChannels.values()) {
