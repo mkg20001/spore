@@ -83,6 +83,9 @@ export interface Libp2pStatus {
 
 const decoder = new TextDecoder();
 
+/** Per-listener radio packet counts, logged when the listener leaves. */
+const radioStats = new WeakMap<RtcChannel, { sent: number; dropped: number }>();
+
 /** A connection-state-shaped handle for radio sessions, so the radio UI treats both backends alike. */
 export class Libp2pRadioSession extends EventTarget {
   /** The libp2p PeerId on the other end, once a channel is up. */
@@ -280,6 +283,8 @@ class Libp2pLink {
         invite.channel?.reset(); // tuned in again: the new channel replaces the old one
         invite.channel = channel;
         session.peer = channel.peer;
+        const stats = { sent: 0, dropped: 0 };
+        radioStats.set(channel, stats);
         broadcast.listeners.add(channel);
         session.setState('connected');
         console.info(`[libp2p] radio: ${channel.peer} tuned in (${broadcast.listeners.size} listening)`);
@@ -288,7 +293,8 @@ class Libp2pLink {
         channel.addEventListener('resumed', () => current() && session.setState('connected'));
         channel.addEventListener('closed', () => {
           broadcast.listeners.delete(channel);
-          console.info(`[libp2p] radio: ${channel.peer} left`);
+          // Dropped = no credit from the node: the listener is behind, or the channel never got going.
+          console.info(`[libp2p] radio: ${channel.peer} left (sent ${stats.sent} packets, dropped ${stats.dropped}, credit ${channel.credit})`);
           if (!current()) return;
           invite.channel = null;
           session.setState('disconnected');
@@ -317,7 +323,10 @@ class Libp2pLink {
           const packet = packets.subarray(at + 2, at + 2 + len);
           at += 2 + len;
           // A listener without credit is behind: drop this packet for them (live audio).
-          for (const listener of listeners) listener.send(packet);
+          for (const listener of listeners) {
+            const stats = radioStats.get(listener);
+            if (stats) stats[listener.send(packet) ? 'sent' : 'dropped']++;
+          }
         }
       });
       this.broadcast = { users: 0, stopTap, ready, listeners };
