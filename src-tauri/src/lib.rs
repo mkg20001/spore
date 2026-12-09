@@ -1,3 +1,4 @@
+mod contract_pointer;
 mod libp2p_link;
 mod rtc;
 mod scanner;
@@ -202,7 +203,8 @@ pub fn run() {
             libp2p_link::libp2p_radio_push,
             libp2p_link::libp2p_radio_stop,
             libp2p_link::libp2p_radio_listen,
-            libp2p_link::libp2p_radio_leave
+            libp2p_link::libp2p_radio_leave,
+            contract_pointer::verify_contract_pointer
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
