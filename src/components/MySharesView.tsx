@@ -2,7 +2,7 @@ import { useState, useRef, FC } from 'react';
 import { useVirtualRows } from '../lib/useVirtualRows';
 import { Folder, FolderCheck, RefreshCw, HardDrive, Music, Disc, Hash, Globe2, Play, Pencil } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
-import { Track } from '../types';
+import { Track, isAudioTrack } from '../types';
 import { EditTagsModal } from './EditTagsModal';
 
 interface MySharesViewProps {
@@ -188,7 +188,7 @@ export const MySharesView: FC<MySharesViewProps> = ({
               {padTop > 0 && <tr style={{ height: padTop }} />}
               {virtualRows.map(({ index: i }) => {
                 const track = shares[i];
-                const isAudio = ['MP3', 'FLAC', 'WAV', 'OGG', 'OPUS', 'M4A', 'AAC', 'AIFF'].includes(track.format.toUpperCase());
+                const isAudio = isAudioTrack(track);
                 return (
                   <tr key={i} data-index={i} ref={measureRef} className="hover:bg-neutral-900/40 group">
                     <td className="py-1.5 px-3 text-center">
