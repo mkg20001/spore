@@ -16,7 +16,20 @@ export interface Libp2pSettings {
 }
 
 const SETTINGS_KEY = 'spore_libp2p_settings';
-const DEFAULT_SETTINGS: Libp2pSettings = { relays: [], relayForOthers: false, torFallback: true, onionOnly: false };
+/**
+ * Public relay run by free-network (free-network/nixos-infra, host freenet-prod-mkg). Its identity
+ * is persistent, so this address is stable. QUIC only: one reservation per relay is enough, and
+ * QUIC reuses the port mapping hole punching relies on.
+ */
+export const DEFAULT_RELAYS = [
+  '/ip4/65.21.82.174/udp/4001/quic-v1/p2p/12D3KooWSmjaPQihdewZJfqxdDP2GMBmgSZrWw3SVwX2yKdy7USt',
+];
+const DEFAULT_SETTINGS: Libp2pSettings = {
+  relays: DEFAULT_RELAYS,
+  relayForOthers: false,
+  torFallback: true,
+  onionOnly: false,
+};
 
 export function getLibp2pSettings(): Libp2pSettings {
   try {

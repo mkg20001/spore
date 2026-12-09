@@ -55,7 +55,8 @@ const Libp2pSection: FC = () => {
           className={`${inputClass} w-full text-[11px] resize-y`}
         />
         <span className="block text-[11px] text-neutral-500 font-sans">
-          We keep a slot on these so peers can reach us when we're behind a NAT.
+          We keep a slot on these so peers can reach us when we're behind a NAT. The default is free-network's
+          public relay.
         </span>
       </label>
       {toggle(
