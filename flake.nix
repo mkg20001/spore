@@ -26,7 +26,7 @@
           cargoLock = {
             lockFile = ./src-tauri/Cargo.lock;
             # Git dependencies need their source hash pinned; update with the rev in Cargo.toml.
-            outputHashes."libp2p-rtc-0.1.0" = "sha256-Kb94GmX6KNmLBQnn0agjJ3zMpp+npAzEHQDcKtk0HqE=";
+            outputHashes."libp2p-rtc-0.1.0" = "sha256-VZWRfeAb7eU4CLxwaxrUd8z+omzcLOs/f3c8PfI3930=";
           };
 
           npmDeps = pkgs.fetchNpmDeps {

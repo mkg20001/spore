@@ -2,6 +2,7 @@ import { FC, useEffect, useState } from 'react';
 import { Settings } from 'lucide-react';
 import { getRtcBackend, setRtcBackend, webviewHasWebRtc, RtcBackend } from '../lib/rtc';
 import { getLibp2pSettings, libp2p, Libp2pInfo, Libp2pSettings, setLibp2pSettings } from '../lib/libp2p';
+import { Libp2pGraph } from './Libp2pGraph';
 
 const inputClass =
   'bg-neutral-950 text-neutral-200 border border-neutral-800 rounded px-2 py-1 focus:outline-none focus:border-emerald-500/70';
@@ -77,6 +78,12 @@ const Libp2pSection: FC = () => {
       >
         Save and restart
       </button>
+      {info && (
+        <div className="space-y-1">
+          <span className="text-[11px] uppercase tracking-wider text-neutral-400 font-semibold">Connections</span>
+          <Libp2pGraph />
+        </div>
+      )}
       <div className="text-[11px] text-neutral-500 break-all">
         {error && <p className="text-rose-400">libp2p failed to start: {error}</p>}
         {info && (

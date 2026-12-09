@@ -52,6 +52,20 @@ export interface Libp2pInfo {
   warnings: string[];
 }
 
+export type ConnectionKind = { type: 'direct' } | { type: 'relayed'; relay: string } | { type: 'tor' };
+
+/** A snapshot of the node (libp2p_status): what the network view draws. */
+export interface Libp2pStatus {
+  peer_id: string;
+  connections: { peer: string; addr: string; kind: ConnectionKind }[];
+  /** Relays we hold a reservation on. */
+  reservations: string[];
+  /** Channel bytes per peer since the node started. */
+  traffic: Record<string, { sent: number; received: number }>;
+  /** Credit balance per peer (mostly relays): positive if it gave us more than we gave it. */
+  balances: Record<string, number>;
+}
+
 type ToJs =
   | { type: 'channel'; channel: number; peer: string; label: string }
   | { type: 'close'; channel: number }
@@ -124,6 +138,13 @@ class Libp2pLink {
     this.broadcast?.stopTap();
     this.broadcast = null;
     await invoke('libp2p_stop');
+  }
+
+  /** The node's connections and traffic; null if it isn't running. */
+  async status(): Promise<Libp2pStatus | null> {
+    if (!this.info) return null;
+    await this.info;
+    return invoke<Libp2pStatus>('libp2p_status');
   }
 
   /** Restarts with the current settings, e.g. after they changed. */

@@ -225,6 +225,7 @@ pub fn run() {
             rtc::rtc_audio_source_close,
             libp2p_link::libp2p_start,
             libp2p_link::libp2p_stop,
+            libp2p_link::libp2p_status,
             libp2p_link::libp2p_dial,
             libp2p_link::libp2p_open_channel,
             libp2p_link::libp2p_send,

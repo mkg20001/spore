@@ -31,7 +31,7 @@ bytes = "1.12.2"
 tokio = { version = "1", features = ["sync", "time"] }
 rtc = "0.21"
 opus = "0.4"
-libp2p-rtc = { git = "https://github.com/free-network/libp2p-rtc", rev = "c18c0cfde06660d93adc80bbe99a51163a3e1127", features = ["tor"] }
+libp2p-rtc = { git = "https://github.com/free-network/libp2p-rtc", rev = "6d37b1bdd4732ff3839f05536ebf8c387fc45f8d", features = ["tor"] }
 ed25519-dalek = "2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

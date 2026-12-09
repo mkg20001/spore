@@ -453,6 +453,25 @@ pub async fn libp2p_stop(state: tauri::State<'_, Libp2pState>) -> Result<(), Str
     Ok(())
 }
 
+#[derive(Serialize)]
+pub struct Libp2pStatus {
+    #[serde(flatten)]
+    status: libp2p_rtc::Status,
+    /// Credit balance per peer we have an account with (mostly relays): positive if it has given
+    /// us more (relayed for us, or bought credit) than we gave it.
+    balances: HashMap<PeerId, i128>,
+}
+
+/// Open connections, relay reservations, channel traffic and relay credit, for the network view.
+#[tauri::command]
+pub async fn libp2p_status(state: tauri::State<'_, Libp2pState>) -> Result<Libp2pStatus, String> {
+    let shared = state.shared().await?;
+    let status = shared.node.status().await.map_err(err)?;
+    let ledger = shared.node.ledger();
+    let balances = ledger.accounts.keys().map(|peer| (*peer, ledger.balance(peer))).collect();
+    Ok(Libp2pStatus { status, balances })
+}
+
 #[tauri::command]
 pub async fn libp2p_dial(state: tauri::State<'_, Libp2pState>, peer: String, addrs: Vec<String>) -> Result<(), String> {
     let shared = state.shared().await?;
