@@ -23,7 +23,11 @@
 
           cargoRoot = "src-tauri";
           buildAndTestSubdir = "src-tauri";
-          cargoLock.lockFile = ./src-tauri/Cargo.lock;
+          cargoLock = {
+            lockFile = ./src-tauri/Cargo.lock;
+            # Git dependencies need their source hash pinned; update with the rev in Cargo.toml.
+            outputHashes."libp2p-rtc-0.1.0" = "sha256-t9qIivSWVbmcwKu8W9vcWIbyO2LmbasQyeoOEVUrH2k=";
+          };
 
           npmDeps = pkgs.fetchNpmDeps {
             inherit (finalAttrs) src;

@@ -1,3 +1,4 @@
+mod libp2p_link;
 mod rtc;
 mod scanner;
 mod transfers;
@@ -157,6 +158,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(rtc::RtcState::default())
+        .manage(libp2p_link::Libp2pState::default())
         .setup(|app| {
             #[cfg(target_os = "linux")]
             if let Some(window) = app.get_webview_window("main") {
@@ -189,7 +191,18 @@ pub fn run() {
             rtc::rtc_audio_source_new,
             rtc::rtc_add_audio_track,
             rtc::rtc_audio_push,
-            rtc::rtc_audio_source_close
+            rtc::rtc_audio_source_close,
+            libp2p_link::libp2p_start,
+            libp2p_link::libp2p_stop,
+            libp2p_link::libp2p_dial,
+            libp2p_link::libp2p_open_channel,
+            libp2p_link::libp2p_send,
+            libp2p_link::libp2p_close_channel,
+            libp2p_link::libp2p_radio_start,
+            libp2p_link::libp2p_radio_push,
+            libp2p_link::libp2p_radio_stop,
+            libp2p_link::libp2p_radio_listen,
+            libp2p_link::libp2p_radio_leave
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

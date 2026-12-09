@@ -39,11 +39,11 @@ const SEND_BUFFER_LIMIT: usize = 1024 * 1024;
 const ICE_GATHER_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Radio audio (decoded PCM) travels in the same frame format under this reserved channel id.
-const AUDIO_FRAME_CHANNEL: u16 = u16::MAX;
+pub(crate) const AUDIO_FRAME_CHANNEL: u16 = u16::MAX;
 /// Opus at 48 kHz stereo, 20 ms frames: what browsers send and expect.
-const OPUS_RATE: u32 = 48_000;
-const OPUS_CHANNELS: usize = 2;
-const FRAME_SAMPLES: usize = 960; // per channel, 20 ms
+pub(crate) const OPUS_RATE: u32 = 48_000;
+pub(crate) const OPUS_CHANNELS: usize = 2;
+pub(crate) const FRAME_SAMPLES: usize = 960; // per channel, 20 ms
 const FRAME_DURATION: Duration = Duration::from_millis(20);
 /// Gaps longer than this many lost packets aren't concealed; playback just resumes.
 const MAX_CONCEALED_FRAMES: u16 = 5;
@@ -58,7 +58,7 @@ fn candidates(sdp: &str) -> Vec<&str> {
 }
 
 /// Raw frame to JS: [channel id: u16 BE][is_text: u8][payload].
-fn message_frame(channel: u16, is_text: bool, payload: &[u8]) -> InvokeResponseBody {
+pub(crate) fn message_frame(channel: u16, is_text: bool, payload: &[u8]) -> InvokeResponseBody {
     let mut frame = Vec::with_capacity(3 + payload.len());
     frame.extend_from_slice(&channel.to_be_bytes());
     frame.push(is_text as u8);
@@ -430,7 +430,7 @@ pub async fn rtc_set_remote_description(
     })
 }
 
-fn header<T: std::str::FromStr>(request: &Request<'_>, name: &str) -> Result<T, String> {
+pub(crate) fn header<T: std::str::FromStr>(request: &Request<'_>, name: &str) -> Result<T, String> {
     request
         .headers()
         .get(name)
