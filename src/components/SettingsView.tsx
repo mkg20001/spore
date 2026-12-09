@@ -1,9 +1,106 @@
-import { FC } from 'react';
+import { FC, useEffect, useState } from 'react';
 import { Settings } from 'lucide-react';
 import { getRtcBackend, setRtcBackend, webviewHasWebRtc, RtcBackend } from '../lib/rtc';
+import { getLibp2pSettings, libp2p, Libp2pInfo, Libp2pSettings, setLibp2pSettings } from '../lib/libp2p';
+
+const inputClass =
+  'bg-neutral-950 text-neutral-200 border border-neutral-800 rounded px-2 py-1 focus:outline-none focus:border-emerald-500/70';
+
+/** libp2p mode options; saving restarts the app like the backend switch does. */
+const Libp2pSection: FC = () => {
+  const [settings, setSettings] = useState<Libp2pSettings>(getLibp2pSettings);
+  const [relaysText, setRelaysText] = useState(settings.relays.join('\n'));
+  const [info, setInfo] = useState<Libp2pInfo | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    libp2p.start().then(setInfo, (err) => setError(String(err)));
+  }, []);
+
+  const save = () => {
+    const relays = relaysText
+      .split('\n')
+      .map((r) => r.trim())
+      .filter(Boolean);
+    setLibp2pSettings({ ...settings, relays });
+    window.location.reload();
+  };
+  const toggle = (key: 'relayForOthers' | 'torFallback' | 'onionOnly', label: string, hint: string, disabled = false) => (
+    <label className={`flex items-start gap-2 ${disabled ? 'opacity-40' : ''}`}>
+      <input
+        type="checkbox"
+        className="mt-0.5"
+        checked={settings[key]}
+        disabled={disabled}
+        onChange={(e) => setSettings({ ...settings, [key]: e.target.checked })}
+      />
+      <span>
+        {label}
+        <span className="block text-[11px] text-neutral-500 font-sans">{hint}</span>
+      </span>
+    </label>
+  );
+
+  return (
+    <section className="max-w-xl bg-neutral-900/60 border border-neutral-800 rounded-md p-4 space-y-3 mt-4">
+      <h3 className="text-[11px] uppercase tracking-wider text-neutral-400 font-semibold">libp2p</h3>
+      <label className="block space-y-1">
+        <span>Relays (one multiaddr per line, ending in /p2p/&lt;id&gt;)</span>
+        <textarea
+          value={relaysText}
+          onChange={(e) => setRelaysText(e.target.value)}
+          rows={3}
+          disabled={settings.onionOnly}
+          placeholder="/dns4/relay.example.org/udp/4001/quic-v1/p2p/12D3KooW…"
+          className={`${inputClass} w-full text-[11px] resize-y`}
+        />
+        <span className="block text-[11px] text-neutral-500 font-sans">
+          We keep a slot on these so peers can reach us when we're behind a NAT.
+        </span>
+      </label>
+      {toggle(
+        'relayForOthers',
+        'Relay for other peers',
+        'When this machine is publicly reachable, carry traffic for peers that can’t connect directly. Metered: peers repay with relaying or proof-of-work.',
+        settings.onionOnly
+      )}
+      {toggle('torFallback', 'Tor fallback', 'Reach peers over Tor when nothing else works. Slow, but needs no relay.', settings.onionOnly)}
+      {toggle(
+        'onionOnly',
+        'Onion-only privacy mode',
+        'Use only Tor, so peers and the directory never see your IP address. Disables relays and direct connections.'
+      )}
+      <button
+        onClick={save}
+        className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-neutral-950 font-semibold cursor-pointer"
+      >
+        Save and restart
+      </button>
+      <div className="text-[11px] text-neutral-500 break-all">
+        {error && <p className="text-rose-400">libp2p failed to start: {error}</p>}
+        {info && (
+          <>
+            <p>
+              PeerId: <span className="text-neutral-300">{info.peerId}</span>
+            </p>
+            {info.addrs.map((a) => (
+              <p key={a}>{a}</p>
+            ))}
+            {info.warnings.map((w) => (
+              <p key={w} className="text-amber-400">
+                {w}
+              </p>
+            ))}
+          </>
+        )}
+      </div>
+    </section>
+  );
+};
 
 export const SettingsView: FC = () => {
   const hasWebviewRtc = webviewHasWebRtc();
+  const backend = getRtcBackend();
 
   return (
     <div className="flex-1 overflow-auto p-6 font-mono text-xs text-neutral-300">
@@ -15,29 +112,34 @@ export const SettingsView: FC = () => {
       <section className="max-w-xl bg-neutral-900/60 border border-neutral-800 rounded-md p-4 space-y-3">
         <h3 className="text-[11px] uppercase tracking-wider text-neutral-400 font-semibold">Network</h3>
         <label className="flex items-center justify-between gap-4">
-          <span>WebRTC implementation</span>
+          <span>Connection backend</span>
           <select
-            value={getRtcBackend()}
+            value={backend}
             onChange={(e) => {
               setRtcBackend(e.target.value as RtcBackend);
               // Connections are made with the backend that was active when they opened; restart cleanly.
               window.location.reload();
             }}
-            className="bg-neutral-950 text-neutral-200 border border-neutral-800 rounded px-2 py-1 focus:outline-none focus:border-emerald-500/70"
+            className={inputClass}
           >
-            <option value="auto">Auto (currently {hasWebviewRtc ? 'webview' : 'Rust'})</option>
+            <option value="auto">Auto (currently {hasWebviewRtc ? 'webview' : 'Rust'} WebRTC)</option>
             <option value="webview" disabled={!hasWebviewRtc}>
-              Webview{hasWebviewRtc ? '' : ' (not available in this webview)'}
+              Webview WebRTC{hasWebviewRtc ? '' : ' (not available in this webview)'}
             </option>
-            <option value="rust">Rust (built-in)</option>
+            <option value="rust">Rust WebRTC (built-in)</option>
+            <option value="libp2p">libp2p (experimental)</option>
           </select>
         </label>
         <p className="text-[11px] text-neutral-500 font-sans leading-relaxed">
           Used for P2P transfers and Spore Radio. <b>Auto</b> uses the webview's own WebRTC when it has one and the
           built-in Rust implementation otherwise (e.g. on Linux, where WebKitGTK ships without WebRTC). Both work with
-          peers on the other one. Changing this reloads the app, which interrupts running transfers and broadcasts.
+          peers on the other one. <b>libp2p</b> connects to other libp2p peers directly, through relays or over Tor,
+          with no STUN or TURN servers; peers without it are still reached over WebRTC. Changing this reloads the app,
+          which interrupts running transfers and broadcasts.
         </p>
       </section>
+
+      {backend === 'libp2p' && <Libp2pSection />}
     </div>
   );
 };

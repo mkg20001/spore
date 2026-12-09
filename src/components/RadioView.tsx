@@ -22,7 +22,7 @@ import {
   Link2,
 } from 'lucide-react';
 import { Track } from '../types';
-import { createRadioOffer, completeRadioOffer, joinRadioOffer } from '../lib/webrtcSignal';
+import { createRadioOffer, completeRadioOffer, joinRadioOffer, inviteNeedsAnswer } from '../lib/webrtcSignal';
 import {
   FreenetRadioBroadcaster,
   FreenetRadioListener,
@@ -1085,6 +1085,7 @@ export const RadioView: FC<RadioViewProps> = ({
                               {inviteCopied ? 'Copied' : 'Copy'}
                             </button>
                           </div>
+                          {inviteNeedsAnswer(pendingInvite.code) ? (
                           <div className="flex items-center gap-2">
                             <input
                               type="text"
@@ -1101,6 +1102,11 @@ export const RadioView: FC<RadioViewProps> = ({
                               Connect
                             </button>
                           </div>
+                          ) : (
+                            <p className="text-[11px] font-mono text-neutral-400">
+                              libp2p invite: listeners connect on their own, no answer code needed.
+                            </p>
+                          )}
                         </div>
                       )}
                     </div>

@@ -16,12 +16,19 @@ import { ContractCodeT } from "@freenetorg/freenet-stdlib/common";
 import { RelatedContractsT } from "@freenetorg/freenet-stdlib/client-request";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { invoke } from "@tauri-apps/api/core";
-import { createPeerConnection } from "./rtc";
+import { createPeerConnection, usingLibp2p } from "./rtc";
+import { libp2p } from "./libp2p";
 import p2pWasmUrl from "../wasm/p2p_contract.wasm?url";
+import libp2pWasmUrl from "../wasm/libp2p_contract.wasm?url";
 import { SearchResult, Track } from "../types";
 
 export const DEFAULT_FREENET_WS_URL = "ws://127.0.0.1:7509/v1/contract/command";
 const DIRECTORY_ROOM_ID = "spore-p2p-directory-v1";
+/** Separate contract (libp2p-contract/) mapping Spore peers to libp2p PeerIds and addresses. */
+const LIBP2P_DIRECTORY_ID = "spore-libp2p-directory-v1";
+/** libp2p channels carry the opener's Spore peer id in their label (checked against the directory). */
+const LIBP2P_CHANNEL_PREFIX = "spore-p2p:";
+const LIBP2P_REPUBLISH_MS = 5 * 60_000;
 const REQUEST_TIMEOUT_MS = 25_000;
 const CHUNK_SIZE = 32 * 1024; // 32 KB per WebRTC DataChannel message
 const MAX_BUFFERED_AMOUNT = 512 * 1024; // 512 KB backpressure cap
@@ -133,28 +140,34 @@ function withTimeout<T>(p: Promise<T>, label = "Freenet request"): Promise<T> {
   ]);
 }
 
-let cachedCode: Promise<{ code: Uint8Array; hash: Uint8Array }> | null = null;
-function loadP2pContractCode(): Promise<{ code: Uint8Array; hash: Uint8Array }> {
-  if (!cachedCode) {
-    cachedCode = fetch(p2pWasmUrl)
+const cachedCode = new Map<string, Promise<{ code: Uint8Array; hash: Uint8Array }>>();
+function loadContractCode(wasmUrl: string): Promise<{ code: Uint8Array; hash: Uint8Array }> {
+  let code = cachedCode.get(wasmUrl);
+  if (!code) {
+    code = fetch(wasmUrl)
       .then((r) => {
-        if (!r.ok) throw new Error(`Failed to load p2p_contract.wasm: HTTP ${r.status}`);
+        if (!r.ok) throw new Error(`Failed to load contract ${wasmUrl}: HTTP ${r.status}`);
         return r.arrayBuffer();
       })
       .then((buf) => {
         const code = new Uint8Array(buf);
         return { code, hash: blake3(code) };
       });
+    cachedCode.set(wasmUrl, code);
   }
-  return cachedCode;
+  return code;
 }
 
-export async function p2pContractKey(roomId: string): Promise<{
+export function p2pContractKey(roomId: string) {
+  return contractKey(p2pWasmUrl, roomId);
+}
+
+async function contractKey(wasmUrl: string, roomId: string): Promise<{
   key: ContractKey;
   code: Uint8Array;
   params: Uint8Array;
 }> {
-  const { code, hash } = await loadP2pContractCode();
+  const { code, hash } = await loadContractCode(wasmUrl);
   const params = enc.encode(roomId);
   const combined = new Uint8Array(hash.length + params.length);
   combined.set(hash, 0);
@@ -241,14 +254,18 @@ function closeApi(api: FreenetWsApi | null) {
   } catch {}
 }
 
-async function getOrNull(api: FreenetWsApi, key: ContractKey): Promise<SporeP2pState | null> {
+async function getRaw(api: FreenetWsApi, key: ContractKey): Promise<Uint8Array | number[] | null> {
   try {
     const res = await withTimeout(api.get(new GetRequest(key, false, false, false)), "Freenet get");
     const raw = (res as { state?: Uint8Array | number[] })?.state;
-    return parseStateBytes(raw);
+    return raw && raw.length > 0 ? raw : null;
   } catch {
     return null;
   }
+}
+
+async function getOrNull(api: FreenetWsApi, key: ContractKey): Promise<SporeP2pState | null> {
+  return parseStateBytes(await getRaw(api, key));
 }
 
 async function putOrUpdate(
@@ -256,15 +273,18 @@ async function putOrUpdate(
   roomId: string,
   deltaState: Partial<SporeP2pState>
 ): Promise<void> {
-  const { key, code, params } = await p2pContractKey(roomId);
   const fullPayload: SporeP2pState = {
     peers: deltaState.peers || {},
     signals: deltaState.signals || {},
     ...(deltaState.catalog ? { catalog: deltaState.catalog } : {}),
   };
-  const bytes = enc.encode(JSON.stringify(fullPayload));
+  await putOrUpdateBytes(api, p2pWasmUrl, roomId, enc.encode(JSON.stringify(fullPayload)));
+}
 
-  const existing = await getOrNull(api, key);
+/** Puts the contract with `bytes` as its state if it doesn't exist yet, else applies them as a delta. */
+async function putOrUpdateBytes(api: FreenetWsApi, wasmUrl: string, roomId: string, bytes: Uint8Array): Promise<void> {
+  const { key, code, params } = await contractKey(wasmUrl, roomId);
+  const existing = await getRaw(api, key);
   if (!existing) {
     const contract = new WasmContractV1(
       new ContractCodeT(asBytes(code), asBytes(key.codePart() ?? new Uint8Array())),
@@ -279,6 +299,36 @@ async function putOrUpdate(
   } else {
     const update = new UpdateData(UpdateDataType.DeltaUpdate, new DeltaUpdate(asBytes(bytes)));
     await withTimeout(api.update(new UpdateRequest(key, update)), "Freenet update");
+  }
+}
+
+// --- libp2p directory (libp2p mode) ---
+
+export interface Libp2pEntry {
+  /** Spore peer id. */
+  peer_id: string;
+  libp2p_id: string;
+  addrs: string[];
+  ts: number;
+}
+
+/** Max addresses per entry, as enforced by the contract. */
+const LIBP2P_MAX_ADDRS = 16;
+
+async function publishLibp2pEntry(api: FreenetWsApi, entry: Libp2pEntry): Promise<void> {
+  const state = { peers: { [entry.peer_id]: { ...entry, addrs: entry.addrs.slice(0, LIBP2P_MAX_ADDRS) } } };
+  await putOrUpdateBytes(api, libp2pWasmUrl, LIBP2P_DIRECTORY_ID, enc.encode(JSON.stringify(state)));
+}
+
+async function fetchLibp2pEntry(api: FreenetWsApi, sporePeerId: string): Promise<Libp2pEntry | null> {
+  const { key } = await contractKey(libp2pWasmUrl, LIBP2P_DIRECTORY_ID);
+  const raw = await getRaw(api, key);
+  if (!raw) return null;
+  try {
+    const state = JSON.parse(dec.decode(toU8(raw))) as { peers?: Record<string, Libp2pEntry> };
+    return state.peers?.[sporePeerId] ?? null;
+  } catch {
+    return null;
   }
 }
 
@@ -473,7 +523,9 @@ export class FreenetP2pNode {
   private getShares: () => Track[] = () => [];
   private uploadCallbacks: UploadEventCallbacks | null = null;
 
-  private peerChannels = new Map<string, { pc: RTCPeerConnection; dc: RTCDataChannel }>();
+  /** `pc` is the RTCPeerConnection, or for libp2p channels just something that closes the channel. */
+  private peerChannels = new Map<string, { pc: { close(): void }; dc: RTCDataChannel }>();
+  private libp2pTimer: ReturnType<typeof setInterval> | null = null;
   private handledIncomingSignals = new Set<string>();
   private pendingOutgoingSignals = new Map<
     string,
@@ -531,6 +583,44 @@ export class FreenetP2pNode {
         if (st) void this.handleDirectoryState(st);
       });
     }, 3000);
+
+    if (usingLibp2p()) void this.startLibp2p();
+  }
+
+  /** libp2p mode: accept channels from peers, and publish where we can be reached. */
+  private async startLibp2p(): Promise<void> {
+    libp2p.onChannel = (dc, libp2pPeer, label) => {
+      if (!label.startsWith(LIBP2P_CHANNEL_PREFIX)) {
+        dc.close();
+        return;
+      }
+      const sporePeerId = label.slice(LIBP2P_CHANNEL_PREFIX.length);
+      // Wire it now so no message is lost, then drop it if the directory says that Spore peer
+      // has a different libp2p identity (the label is only a claim).
+      this.wireDataChannel(sporePeerId, { close: () => dc.close() }, dc);
+      if (this.api) {
+        void fetchLibp2pEntry(this.api, sporePeerId).then((entry) => {
+          if (entry && entry.libp2p_id !== libp2pPeer) {
+            console.warn(`[Spore P2P] libp2p peer ${libp2pPeer} claimed to be ${sporePeerId}; closing`);
+            dc.close();
+          }
+        });
+      }
+    };
+    try {
+      const info = await libp2p.start();
+      const publish = () => {
+        if (!this.api || this.stopped) return;
+        const entry = { peer_id: this.myPeerId, libp2p_id: info.peerId, addrs: info.addrs, ts: Date.now() };
+        void publishLibp2pEntry(this.api, entry).catch((err) =>
+          console.warn("[Spore P2P] publishing our libp2p addresses failed:", err)
+        );
+      };
+      publish();
+      this.libp2pTimer = setInterval(publish, LIBP2P_REPUBLISH_MS);
+    } catch (err) {
+      console.warn("[Spore P2P] libp2p mode failed to start; connections use WebRTC:", err);
+    }
   }
 
   stop(): void {
@@ -539,6 +629,11 @@ export class FreenetP2pNode {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    if (this.libp2pTimer) {
+      clearInterval(this.libp2pTimer);
+      this.libp2pTimer = null;
+    }
+    libp2p.onChannel = null; // the node itself keeps running (radio may use it)
     for (const { pc, dc } of this.peerChannels.values()) {
       try {
         dc.close();
@@ -639,7 +734,7 @@ export class FreenetP2pNode {
     }
   }
 
-  private wireDataChannel(remotePeerId: string, pc: RTCPeerConnection, dc: RTCDataChannel) {
+  private wireDataChannel(remotePeerId: string, pc: { close(): void }, dc: RTCDataChannel) {
     dc.binaryType = "arraybuffer";
     this.peerChannels.set(remotePeerId, { pc, dc });
 
@@ -806,6 +901,19 @@ export class FreenetP2pNode {
     }
     if (!this.api) {
       throw new Error("Freenet node not connected");
+    }
+
+    if (usingLibp2p()) {
+      const entry = await fetchLibp2pEntry(this.api, targetPeerId);
+      if (entry) {
+        try {
+          const dc = await libp2p.connect(entry.libp2p_id, entry.addrs, LIBP2P_CHANNEL_PREFIX + this.myPeerId);
+          this.wireDataChannel(targetPeerId, { close: () => dc.close() }, dc);
+          return dc;
+        } catch (err) {
+          console.warn(`[Spore P2P] libp2p connection to ${targetPeerId} failed; trying WebRTC:`, err);
+        }
+      }
     }
 
     const pc = createPeerConnection(RTC_CONFIG);
