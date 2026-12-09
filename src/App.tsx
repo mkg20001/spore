@@ -502,7 +502,16 @@ export function App() {
 
         {activeTab === 'search' && (
           <SearchView
-            results={searchResults}
+            results={searchResults.map((res) => {
+              // Network results have no path; play our own copy (shared or downloaded) if we have one.
+              if (res.track.path) return res;
+              const hash = res.track.blake3_hash;
+              const path =
+                hash &&
+                (shares.find((t) => t.blake3_hash === hash)?.path ||
+                  transfers.find((t) => t.type === 'download' && t.status === 'completed' && t.track.blake3_hash === hash)?.localPath);
+              return path ? { ...res, track: { ...res.track, path } } : res;
+            })}
             query={lastQuery}
             onSearch={handleSearch}
             filterFormat={searchFormat}
@@ -547,6 +556,7 @@ export function App() {
         {/* Keep RadioView always mounted so switching tabs never interrupts WebRTC broadcast or listener */}
         <div className={activeTab === 'radio' ? 'flex-1 flex flex-col overflow-hidden' : 'hidden'}>
           <RadioView
+            username={username}
             shares={shares}
             onPlayTrack={handlePlayTrack}
             currentPlayingTrack={currentTrack}

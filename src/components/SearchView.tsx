@@ -191,8 +191,9 @@ export const SearchView: FC<SearchViewProps> = ({
                           e.stopPropagation();
                           onPlayTrack(res.track);
                         }}
-                        title="Listen to preview / local track"
-                        className="text-neutral-500 hover:text-emerald-400 transition-colors cursor-pointer"
+                        disabled={!res.track.path}
+                        title={res.track.path ? 'Play local copy' : 'Download it first to play'}
+                        className="text-neutral-500 hover:text-emerald-400 transition-colors cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:text-neutral-500"
                       >
                         <Play className="w-3.5 h-3.5 fill-current" />
                       </button>

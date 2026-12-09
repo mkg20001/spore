@@ -33,6 +33,8 @@ import {
 } from '../lib/freenetRadio';
 
 interface RadioViewProps {
+  /** Our nickname: the default DJ name. */
+  username: string;
   shares: Track[];
   onPlayTrack: (track: Track) => void;
   currentPlayingTrack: Track | null;
@@ -58,6 +60,7 @@ interface ListenerConnection {
 }
 
 export const RadioView: FC<RadioViewProps> = ({
+  username,
   shares,
   onPlayTrack,
   currentPlayingTrack,
@@ -74,7 +77,8 @@ export const RadioView: FC<RadioViewProps> = ({
   // Station configuration
   const [stationName, setStationName] = useState('Spore Sovereign FM');
   const [genre, setGenre] = useState('Electronic / Ambient / IDM');
-  const [djName, setDjName] = useState('scobru');
+  const [djName, setDjName] = useState(username);
+  useEffect(() => setDjName(username), [username]);
   const [roomId, setRoomId] = useState(() => getOrCreateLocalRoomId());
 
   // External audio source state
