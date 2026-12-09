@@ -25,6 +25,9 @@ export default defineConfig(() => ({
           port: 1421,
         }
       : undefined,
+    // 4. show the webview's console in the `tauri dev` terminal (Vite forwards only error/warn by
+    //    default, which hid the app's diagnostics, e.g. audio context state)
+    forwardConsole: { unhandledErrors: true, logLevels: ["error", "warn", "info", "log"] },
     watch: {
       // 3. tell Vite to ignore watching `src-tauri`
       ignored: ["**/src-tauri/**"],
