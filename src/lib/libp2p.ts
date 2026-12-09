@@ -3,7 +3,7 @@
 // signed addresses) speeds that up. Channels look like RTCDataChannels to the rest of the app.
 // Radio is Opus over a channel, en/decoded in Rust.
 import { invoke } from '@tauri-apps/api/core';
-import { ChannelTransport, RustDataChannel, startPcmPlayback, tapPcm } from './rtc';
+import { ChannelTransport, RustDataChannel, startPcmPlayback, tapPcm, usingLibp2p } from './rtc';
 import { RtcChannel, RtcNode } from './rtcNode';
 
 /** Spore's data channels. The opener's first message is the channel's label; after that every
@@ -402,6 +402,10 @@ class Libp2pLink {
 }
 
 export const libp2p = new Libp2pLink();
+
+// Switching backend reloads only the webview; rtc-node, a Rust-side child process, outlives it.
+// Outside libp2p mode, stop one left over from before the switch (lp2p: radio invites restart it).
+if (!usingLibp2p()) void invoke('rtc_node_stop').catch((err) => console.warn('[libp2p] stopping rtc-node failed:', err));
 
 /** Radio invite codes for libp2p mode: no answer code needed, listeners dial the broadcaster. */
 const INVITE_PREFIX = 'lp2p:';
