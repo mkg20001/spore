@@ -23,7 +23,11 @@
 
           cargoRoot = "src-tauri";
           buildAndTestSubdir = "src-tauri";
-          cargoLock.lockFile = ./src-tauri/Cargo.lock;
+          cargoLock = {
+            lockFile = ./src-tauri/Cargo.lock;
+            # Git dependencies need their source hash pinned; update with the rev in Cargo.toml.
+            outputHashes."libp2p-rtc-0.1.0" = "sha256-VZWRfeAb7eU4CLxwaxrUd8z+omzcLOs/f3c8PfI3930=";
+          };
 
           npmDeps = pkgs.fetchNpmDeps {
             inherit (finalAttrs) src;
@@ -41,9 +45,12 @@
           # cmake is only for the opus crate's build script, not a cmake project.
           dontUseCmakeConfigure = true;
 
-          # The WebRTC tests open real peer connections; the build sandbox has only loopback, where
-          # webrtc-rs can't create a peer. They run in the dev shell (cargo test) instead.
-          checkFlags = [ "--skip=rtc::tests" ];
+          # Network tests run in the dev shell (cargo test) instead: the build sandbox has only
+          # loopback, where webrtc-rs can't create a peer, and no resolver config for libp2p's DNS.
+          checkFlags = [
+            "--skip=rtc::tests"
+            "--skip=libp2p_link::tests"
+          ];
 
           buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxLibs;
 

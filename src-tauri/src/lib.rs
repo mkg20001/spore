@@ -1,3 +1,5 @@
+mod contract_pointer;
+mod libp2p_link;
 mod rtc;
 mod scanner;
 mod transfers;
@@ -152,11 +154,42 @@ fn configure_webkitgtk_media(webview: tauri::webview::PlatformWebview) {
     view.reload();
 }
 
+/// WebKitGTK only hands media URLs with allow-listed schemes to GStreamer (blob, data, file, http(s),
+/// mediasourceblob, mediastream); local tracks play from Tauri's `asset://`, which it refuses as
+/// "source not supported". WEBKIT_GST_ALLOWED_URI_PROTOCOLS extends that list; the web process
+/// inherits it, so it has to be set before the webview starts.
+#[cfg(target_os = "linux")]
+fn allow_asset_media() {
+    const VAR: &str = "WEBKIT_GST_ALLOWED_URI_PROTOCOLS";
+    let current = std::env::var(VAR).unwrap_or_default();
+    if current.split(',').any(|p| p.trim().eq_ignore_ascii_case("asset")) {
+        return;
+    }
+    let value = if current.trim().is_empty() { "asset".to_owned() } else { format!("{current},asset") };
+    // SAFETY: called first thing in run(), before any other thread exists.
+    unsafe { std::env::set_var(VAR, value) };
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    allow_asset_media();
+
+    // libp2p-rtc (and libp2p, Arti) log through `tracing`. RUST_LOG overrides the default, e.g.
+    // RUST_LOG=info,libp2p_rtc=trace,libp2p_dcutr=debug,libp2p_relay=debug. webrtc-rs (`rtc`) is
+    // held to errors by default: it warns on every early ICE packet, which is routine.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,rtc=error,libp2p_rtc=debug")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(rtc::RtcState::default())
+        .manage(libp2p_link::Libp2pState::default())
         .setup(|app| {
             #[cfg(target_os = "linux")]
             if let Some(window) = app.get_webview_window("main") {
@@ -189,7 +222,20 @@ pub fn run() {
             rtc::rtc_audio_source_new,
             rtc::rtc_add_audio_track,
             rtc::rtc_audio_push,
-            rtc::rtc_audio_source_close
+            rtc::rtc_audio_source_close,
+            libp2p_link::libp2p_start,
+            libp2p_link::libp2p_stop,
+            libp2p_link::libp2p_status,
+            libp2p_link::libp2p_dial,
+            libp2p_link::libp2p_open_channel,
+            libp2p_link::libp2p_send,
+            libp2p_link::libp2p_close_channel,
+            libp2p_link::libp2p_radio_start,
+            libp2p_link::libp2p_radio_push,
+            libp2p_link::libp2p_radio_stop,
+            libp2p_link::libp2p_radio_listen,
+            libp2p_link::libp2p_radio_leave,
+            contract_pointer::verify_contract_pointer
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,27 +1,32 @@
 // WebRTC backend selection. The webview's own RTCPeerConnection is used where it exists; where it
 // doesn't (WebKitGTK is built without WebRTC by default), a Rust implementation (src-tauri/src/rtc.rs)
 // stands in behind the same interface. The backend can also be forced in settings.
+// 'libp2p' (src/lib/libp2p.ts) connects peers that publish libp2p info without WebRTC, and uses the
+// 'auto' WebRTC choice for peers that don't.
 import { Channel, invoke } from '@tauri-apps/api/core';
 
-export type RtcBackend = 'auto' | 'webview' | 'rust';
+export type RtcBackend = 'auto' | 'webview' | 'rust' | 'libp2p';
 const BACKEND_KEY = 'spore_rtc_backend';
 
 export const webviewHasWebRtc = (): boolean => typeof RTCPeerConnection !== 'undefined';
 
 export function getRtcBackend(): RtcBackend {
   const stored = localStorage.getItem(BACKEND_KEY);
-  return stored === 'webview' || stored === 'rust' ? stored : 'auto';
+  return stored === 'webview' || stored === 'rust' || stored === 'libp2p' ? stored : 'auto';
 }
 
 export function setRtcBackend(backend: RtcBackend): void {
   localStorage.setItem(BACKEND_KEY, backend);
 }
 
-/** Whether new connections will use the Rust backend. */
+/** Whether new WebRTC connections will use the Rust backend. */
 export function usingRustRtc(): boolean {
   const backend = getRtcBackend();
-  return backend === 'rust' || (backend === 'auto' && !webviewHasWebRtc());
+  return backend === 'rust' || ((backend === 'auto' || backend === 'libp2p') && !webviewHasWebRtc());
 }
+
+/** Whether libp2p mode is on: peers in the libp2p directory are reached over libp2p. */
+export const usingLibp2p = (): boolean => getRtcBackend() === 'libp2p';
 
 export function createPeerConnection(config: RTCConfiguration): RTCPeerConnection {
   if (usingRustRtc()) return new RustPeerConnection(config) as unknown as RTCPeerConnection;
@@ -47,11 +52,16 @@ const SAMPLE_RATE = 48000;
 // gets stuck "interrupted" and never renders, while ScriptProcessor runs reliably.
 const BLOCK = 2048; // ~43 ms per callback: slack for main-thread hiccups
 
-function newAudioContext(): AudioContext {
+export function newAudioContext(): AudioContext {
   const ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
-  // Contexts created outside a click may start suspended; resume now and on the next interaction.
-  void ctx.resume();
-  const unlock = () => void ctx.resume();
+  // Contexts created outside a click start suspended in WebKit and render nothing; create them inside
+  // the click handler (before any await). As a fallback, resume on the next interaction.
+  ctx.onstatechange = () => console.info(`[audio] context ${ctx.state}`);
+  const resume = () => {
+    if (ctx.state === 'suspended') ctx.resume().catch((e) => console.warn('[audio] resume failed:', e));
+  };
+  resume();
+  const unlock = resume;
   document.addEventListener('pointerdown', unlock, { once: true });
   document.addEventListener('keydown', unlock, { once: true });
   return ctx;
@@ -112,39 +122,62 @@ interface BroadcastSource {
 }
 const broadcastSources = new Map<MediaStream, BroadcastSource>();
 
+/**
+ * Taps `stream` as interleaved stereo Int16 PCM at 48 kHz and hands it to `push`, one call at a time
+ * so it arrives in order. Returns a function that stops the tap.
+ */
+export function tapPcm(stream: MediaStream, push: (pcm: Uint8Array) => Promise<unknown>): () => void {
+  let closed = false;
+  const ctx = newAudioContext();
+  const tap = ctx.createScriptProcessor(BLOCK, 2, 2);
+  ctx.createMediaStreamSource(stream).connect(tap);
+  // A ScriptProcessor only runs while connected to the output; its output stays silent.
+  tap.connect(ctx.destination);
+  let pushes: Promise<unknown> = Promise.resolve();
+  tap.onaudioprocess = (e) => {
+    e.outputBuffer.getChannelData(0).fill(0);
+    e.outputBuffer.getChannelData(1).fill(0);
+    if (closed) return;
+    const left = e.inputBuffer.getChannelData(0);
+    const right = e.inputBuffer.numberOfChannels > 1 ? e.inputBuffer.getChannelData(1) : left; // mono -> both
+    const pcm = new Int16Array(left.length * 2);
+    for (let i = 0; i < left.length; i++) {
+      pcm[2 * i] = toInt16(left[i]);
+      pcm[2 * i + 1] = toInt16(right[i]);
+    }
+    const bytes = new Uint8Array(pcm.buffer);
+    pushes = pushes.then(() => push(bytes)).catch((err) => console.error('[rtc] audio push failed:', err));
+  };
+  return () => {
+    closed = true;
+    void ctx.close();
+  };
+}
+
+/** Plays interleaved stereo Int16 PCM pushed to `pcm` into a MediaStream. */
+export function startPcmPlayback(): { ctx: AudioContext; pcm: PcmPlayer; stream: MediaStream } {
+  const ctx = newAudioContext();
+  const pcm = new PcmPlayer();
+  const node = ctx.createScriptProcessor(BLOCK, 0, 2);
+  node.onaudioprocess = (e) => pcm.fill(e.outputBuffer.getChannelData(0), e.outputBuffer.getChannelData(1));
+  const dest = ctx.createMediaStreamDestination();
+  node.connect(dest);
+  return { ctx, pcm, stream: dest.stream };
+}
+
 function acquireBroadcastSource(stream: MediaStream): BroadcastSource {
   const existing = broadcastSources.get(stream);
   if (existing) {
     existing.users++;
     return existing;
   }
-  let ctx: AudioContext | null = null;
+  let stopTap: (() => void) | null = null;
   let closed = false;
   const id = (async () => {
     const sourceId = await invoke<number>('rtc_audio_source_new');
-    ctx = newAudioContext();
-    const tap = ctx.createScriptProcessor(BLOCK, 2, 2);
-    ctx.createMediaStreamSource(stream).connect(tap);
-    // A ScriptProcessor only runs while connected to the output; its output stays silent.
-    tap.connect(ctx.destination);
-    // One push at a time so PCM reaches the encoder in order.
-    let pushes: Promise<unknown> = Promise.resolve();
-    tap.onaudioprocess = (e) => {
-      e.outputBuffer.getChannelData(0).fill(0);
-      e.outputBuffer.getChannelData(1).fill(0);
-      if (closed) return;
-      const left = e.inputBuffer.getChannelData(0);
-      const right = e.inputBuffer.numberOfChannels > 1 ? e.inputBuffer.getChannelData(1) : left; // mono -> both
-      const pcm = new Int16Array(left.length * 2);
-      for (let i = 0; i < left.length; i++) {
-        pcm[2 * i] = toInt16(left[i]);
-        pcm[2 * i + 1] = toInt16(right[i]);
-      }
-      const bytes = new Uint8Array(pcm.buffer);
-      pushes = pushes
-        .then(() => invoke('rtc_audio_push', bytes, { headers: { source: String(sourceId) } }))
-        .catch((err) => console.error('[rtc] audio push failed:', err));
-    };
+    if (!closed) {
+      stopTap = tapPcm(stream, (bytes) => invoke('rtc_audio_push', bytes, { headers: { source: String(sourceId) } }));
+    }
     return sourceId;
   })();
   const source: BroadcastSource = {
@@ -153,7 +186,7 @@ function acquireBroadcastSource(stream: MediaStream): BroadcastSource {
     close: () => {
       closed = true;
       broadcastSources.delete(stream);
-      void ctx?.close();
+      stopTap?.();
       void id.then((sourceId) => invoke('rtc_audio_source_close', { source: sourceId })).catch(() => {});
     },
   };
@@ -177,6 +210,13 @@ export class RustPeerConnection extends EventTarget {
   /** Resolves to the Rust peer id. */
   readonly ready: Promise<number>;
   private readonly channels = new Map<number, RustDataChannel>();
+  private readonly transport: ChannelTransport = {
+    send: async (channel, bytes, isText) => {
+      const peer = await this.ready;
+      await invoke('rtc_send', bytes, { headers: { peer: String(peer), channel: String(channel), text: isText ? '1' : '0' } });
+    },
+    close: async (channel) => invoke('rtc_close_channel', { peer: await this.ready, channel }),
+  };
   /** Channels/tracks being set up in Rust; offers must include them. */
   private pendingChannels: Promise<unknown>[] = [];
   private closed = false;
@@ -192,7 +232,7 @@ export class RustPeerConnection extends EventTarget {
   }
 
   createDataChannel(label: string, init?: RTCDataChannelInit): RTCDataChannel {
-    const dc = new RustDataChannel(label, this);
+    const dc = new RustDataChannel(label, this.transport);
     const created = this.ready
       .then((peer) => invoke<number>('rtc_create_data_channel', { peer, label, ordered: init?.ordered ?? true }))
       .then((id) => {
@@ -270,7 +310,7 @@ export class RustPeerConnection extends EventTarget {
         if (!this.closed) this.setConnectionState(ev.state);
         break;
       case 'dataChannel': {
-        const dc = new RustDataChannel(ev.label, this);
+        const dc = new RustDataChannel(ev.label, this.transport);
         dc.bind(ev.channel);
         this.channels.set(ev.channel, dc);
         this.ondatachannel?.({ channel: dc as unknown as RTCDataChannel });
@@ -292,16 +332,11 @@ export class RustPeerConnection extends EventTarget {
   /** Remote audio: Rust sends decoded PCM, played into a MediaStream handed out via a 'track' event. */
   private startPlayer() {
     if (this.player) return;
-    const ctx = newAudioContext();
-    const pcm = new PcmPlayer();
+    const { ctx, pcm, stream } = startPcmPlayback();
     this.player = { ctx, pcm };
-    const node = ctx.createScriptProcessor(BLOCK, 0, 2);
-    node.onaudioprocess = (e) => pcm.fill(e.outputBuffer.getChannelData(0), e.outputBuffer.getChannelData(1));
-    const dest = ctx.createMediaStreamDestination();
-    node.connect(dest);
     const ev = Object.assign(new Event('track'), {
-      track: dest.stream.getAudioTracks()[0],
-      streams: [dest.stream],
+      track: stream.getAudioTracks()[0],
+      streams: [stream],
     }) as unknown as RTCTrackEvent;
     this.ontrack?.(ev);
     this.dispatchEvent(ev);
@@ -322,8 +357,14 @@ export class RustPeerConnection extends EventTarget {
   }
 }
 
+/** How a RustDataChannel reaches its Rust side (the WebRTC backend, or libp2p mode). */
+export interface ChannelTransport {
+  send(channel: number, bytes: Uint8Array, isText: boolean): Promise<unknown>;
+  close(channel: number): Promise<unknown>;
+}
+
 /** The subset of RTCDataChannel the app uses. Messages are always delivered as ArrayBuffer/string. */
-class RustDataChannel extends EventTarget {
+export class RustDataChannel extends EventTarget {
   readyState: RTCDataChannelState = 'connecting';
   binaryType: BinaryType = 'arraybuffer';
   /** Bytes handed to send() that Rust hasn't accepted yet (Rust waits while its own buffer is full). */
@@ -338,7 +379,7 @@ class RustDataChannel extends EventTarget {
 
   constructor(
     readonly label: string,
-    private readonly pc: RustPeerConnection
+    private readonly transport: ChannelTransport
   ) {
     super();
   }
@@ -360,12 +401,8 @@ class RustDataChannel extends EventTarget {
     const channel = this.id;
     this.bufferedAmount += bytes.byteLength;
     this.sendQueue = this.sendQueue
-      .then(async () => {
-        const peer = await this.pc.ready;
-        await invoke('rtc_send', bytes, {
-          headers: { peer: String(peer), channel: String(channel), text: isText ? '1' : '0' },
-        });
-      })
+      .then(() => this.transport.send(channel, bytes, isText))
+      .then(() => {})
       .catch((e) => console.error(`[rtc] send on channel ${channel} failed:`, e))
       .finally(() => {
         this.bufferedAmount -= bytes.byteLength;
@@ -375,10 +412,7 @@ class RustDataChannel extends EventTarget {
   close(): void {
     if (this.id === null || this.readyState === 'closed') return;
     this.readyState = 'closing';
-    const channel = this.id;
-    void this.pc.ready
-      .then((peer) => invoke('rtc_close_channel', { peer, channel }))
-      .catch((e) => console.error('[rtc] channel close failed:', e));
+    void this.transport.close(this.id).catch((e) => console.error('[rtc] channel close failed:', e));
   }
 
   setState(state: 'open' | 'closed') {
