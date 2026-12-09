@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { Search, ArrowDownUp, HardDrive, Radio, Shield, Settings } from 'lucide-react';
 import { SettingsView } from './components/SettingsView';
 import { invoke } from '@tauri-apps/api/core';
-import { Track, SearchResult, TransferItem } from './types';
+import { Track, SearchResult, TransferItem, isAudioTrack } from './types';
 import { SearchView } from './components/SearchView';
 import { TransfersView } from './components/TransfersView';
 import { MySharesView } from './components/MySharesView';
@@ -95,9 +95,12 @@ export function App() {
       .catch((err) => console.error('Failed to save library:', err));
   }, [shares, libraryLoaded]);
 
+  // The radio plays only audio: shares also hold release extras (artwork, cue sheets, notes).
+  const radioShares = shares.filter(isAudioTrack);
+
   useEffect(() => {
-    if (radioQueue.length === 0 && shares.length > 0) {
-      setRadioQueue(shares);
+    if (radioQueue.length === 0 && radioShares.length > 0) {
+      setRadioQueue(radioShares);
       setRadioQueueIndex(0);
     }
   }, [shares, radioQueue.length]);
@@ -557,7 +560,7 @@ export function App() {
         <div className={activeTab === 'radio' ? 'flex-1 flex flex-col overflow-hidden' : 'hidden'}>
           <RadioView
             username={username}
-            shares={shares}
+            shares={radioShares}
             onPlayTrack={handlePlayTrack}
             currentPlayingTrack={currentTrack}
             isPlaying={isPlaying}

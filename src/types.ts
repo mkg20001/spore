@@ -14,6 +14,11 @@ export interface Track {
   blake3_hash: string;
 }
 
+const AUDIO_FORMATS = ['MP3', 'FLAC', 'WAV', 'OGG', 'OPUS', 'M4A', 'AAC', 'AIFF'];
+
+/** Audio, as opposed to a release extra (artwork, cue sheet, notes). */
+export const isAudioTrack = (track: Track): boolean => AUDIO_FORMATS.includes(track.format.toUpperCase());
+
 export interface SearchResult {
   id: string;
   track: Track;
