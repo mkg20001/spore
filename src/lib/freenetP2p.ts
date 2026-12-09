@@ -18,6 +18,7 @@ import { blake3 } from "@noble/hashes/blake3.js";
 import { invoke } from "@tauri-apps/api/core";
 import { createPeerConnection, usingLibp2p } from "./rtc";
 import { libp2p } from "./libp2p";
+import { currentP2pCodeHash, resolveP2pContract } from "./contractPointer";
 import p2pWasmUrl from "../wasm/p2p_contract.wasm?url";
 import { SearchResult, Track } from "../types";
 
@@ -183,12 +184,16 @@ export function p2pContractKey(roomId: string) {
   return contractKey(p2pWasmUrl, roomId);
 }
 
+/** `code` is null when the network uses a newer contract build than the one bundled here. */
 async function contractKey(wasmUrl: string, roomId: string): Promise<{
   key: ContractKey;
-  code: Uint8Array;
+  code: Uint8Array | null;
   params: Uint8Array;
 }> {
-  const { code, hash } = await loadContractCode(wasmUrl);
+  const bundled = await loadContractCode(wasmUrl);
+  // The P2P contract's current build comes from its signed pointer (contractPointer.ts).
+  const hash = wasmUrl === p2pWasmUrl ? await currentP2pCodeHash(bundled.hash) : bundled.hash;
+  const code = hash.every((b, i) => b === bundled.hash[i]) ? bundled.code : null;
   const params = enc.encode(roomId);
   const combined = new Uint8Array(hash.length + params.length);
   combined.set(hash, 0);
@@ -253,7 +258,14 @@ async function openFreenetSocket(
           },
           onOpen: () => {
             opened = true;
-            resolve(api);
+            // Settle which P2P contract build is current before anyone derives a key over this socket.
+            void loadContractCode(p2pWasmUrl).then(
+              ({ hash }) => {
+                resolveP2pContract(api, hash);
+                resolve(api);
+              },
+              (err) => reject(err)
+            );
           },
           onClose: () => {
             const err = new Error(`Freenet node connection closed (${wsUrl})`);
@@ -307,6 +319,9 @@ async function putOrUpdateBytes(api: FreenetWsApi, wasmUrl: string, roomId: stri
   const { key, code, params } = await contractKey(wasmUrl, roomId);
   const existing = await getRaw(api, key);
   if (!existing) {
+    if (!code) {
+      throw new Error("The network has moved to a newer version of spore's P2P contract; please update spore");
+    }
     const contract = new WasmContractV1(
       new ContractCodeT(asBytes(code), asBytes(key.codePart() ?? new Uint8Array())),
       asBytes(params),

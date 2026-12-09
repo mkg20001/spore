@@ -140,6 +140,15 @@ Spore separates **Catalog Discovery** from **Data Transfer** to maintain high sp
   - **Self-Healing**: If nodes go offline, any client can reconstruct the missing shards and republish them with `repairBlob()`.
   - **100% Anonymous**: IP addresses are never revealed between peers.
 
+#### Mode C: libp2p (opt-in, `src/lib/libp2p.ts` + `src-tauri/src/libp2p_link.rs`)
+- Built on [libp2p-rtc](https://github.com/free-network/libp2p-rtc): direct connections, NAT hole punching, relays metered by signed byte receipts (repayable with proof-of-work), and a Tor fallback with an onion-only privacy mode.
+- **Discovery**: each peer's directory entry (`PeerInfo.libp2p` in `p2p-contract`) carries its libp2p PeerId and addresses; peers dial each other directly, with no offer/answer round trip. Peers without libp2p info are reached over WebRTC.
+- **Radio**: invites are `lp2p:<PeerId+addrs>` and need no answer code; audio is Opus over a libp2p channel.
+
+### 4.2.1 Contract upgrades (signed pointer)
+- A Freenet contract key is `BLAKE3(code_hash ‖ params)`, so changing `p2p-contract` re-keys the directory. Clients find the current build through an author-signed **pointer contract** (freenet-core#5194; wire format from freenet-migrate's `contracts/pointer-contract`, reimplemented, not linked): `src/lib/contractPointer.ts` resolves it, `src-tauri/src/contract_pointer.rs` verifies records, and an anti-rollback floor (seeded with the bundled build) stops peers from serving an older one.
+- **Releasing a changed contract**: rebuild `src/wasm/p2p_contract.wasm`, bump `BUNDLED_POINTER_VERSION` in `contractPointer.ts`, and publish the same version with the offline signing key: `node scripts/pointer.mjs publish --version N`. Clients on older builds then follow the pointer for reads and updates (creating a missing contract needs the new code, so they're asked to update).
+
 ### 4.3 Spore Radio (`radio-contract` + WebRTC)
 - **Contract (`radio-contract/src/lib.rs` -> `src/wasm/radio_contract.wasm`)**: Keyed by UTF-8 `roomId` (e.g. `sp-...`). Holds `StationInfo` (`station_name`, `genre`, `dj_name`, `now_playing`, `live`, `ts`) and a bounded map of up to 16 `SignalEntry` records (`listener_id`, `joined_at`, `offer`, `answer`, `ts`) with a monotonic lattice merge (`join -> offer -> answer`).
 - **Broadcaster (`FreenetRadioBroadcaster` in `src/lib/freenetRadio.ts`)**: Publishes/subscribes to the room contract over `ws://127.0.0.1:7509/v1/contract/command`, automatically creates WebRTC offers (`createRadioOffer`) for joining listeners, and completes handshakes when answers arrive.
