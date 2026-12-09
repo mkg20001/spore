@@ -1,5 +1,7 @@
-//! Spore P2P Freenet contract: stores peer presence, per-peer music catalogs,
-//! and automatic WebRTC DataChannel signaling for P2P file transfers.
+//! Spore P2P Freenet contract: stores peer presence (including where a peer can be reached over
+//! libp2p), per-peer music catalogs, and automatic WebRTC DataChannel signaling for P2P file
+//! transfers. Clients find the current version of this contract through an author-signed pointer
+//! (see src/lib/contractPointer.ts), so changing it doesn't strand them.
 
 use freenet_stdlib::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -10,6 +12,18 @@ pub const MAX_SIGNALS: usize = 32;
 pub const MAX_TRACKS: usize = 2000;
 pub const MAX_SDP_LEN: usize = 32 * 1024;
 pub const MAX_STR_LEN: usize = 256;
+pub const MAX_LIBP2P_ADDRS: usize = 16;
+pub const MAX_ADDR_LEN: usize = 512;
+
+/// Where a peer can be reached over libp2p (libp2p mode).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Libp2pInfo {
+    /// libp2p PeerId (base58), the identity the connection authenticates.
+    pub libp2p_id: String,
+    /// Multiaddrs to dial, best first; may include `/p2p-circuit` and `/onion3` addresses.
+    #[serde(default)]
+    pub addrs: Vec<String>,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PeerInfo {
@@ -18,6 +32,8 @@ pub struct PeerInfo {
     pub track_count: u32,
     pub total_bytes: u64,
     pub ts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libp2p: Option<Libp2pInfo>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -96,13 +112,23 @@ fn signal_key(e: &P2pSignal) -> (u8, u64, u64, &Option<String>, &Option<String>)
     (progress_rank(e), e.ts, e.created_at, &e.offer, &e.answer)
 }
 
-fn peer_key(p: &PeerInfo) -> (u64, u32, u64, &str) {
-    (p.ts, p.track_count, p.total_bytes, &p.username)
+/// A total order, so peers merging the same entries in any order converge.
+fn peer_key(p: &PeerInfo) -> (u64, u32, u64, &str, &Option<Libp2pInfo>) {
+    (p.ts, p.track_count, p.total_bytes, &p.username, &p.libp2p)
 }
 
 fn check_peer(k: &str, p: &PeerInfo) -> Result<(), ContractError> {
     if k.is_empty() || k != p.peer_id || k.len() > 128 || p.username.len() > MAX_STR_LEN {
         return Err(err("invalid peer"));
+    }
+    if let Some(l) = &p.libp2p {
+        let ok = !l.libp2p_id.is_empty()
+            && l.libp2p_id.len() <= 128
+            && l.addrs.len() <= MAX_LIBP2P_ADDRS
+            && l.addrs.iter().all(|a| !a.is_empty() && a.len() <= MAX_ADDR_LEN);
+        if !ok {
+            return Err(err("invalid libp2p info"));
+        }
     }
     Ok(())
 }
@@ -311,5 +337,50 @@ impl ContractInterface for SporeP2pContract {
         } else {
             Ok(StateDelta::from(ser(&d)?))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(ts: u64, libp2p: Option<&str>) -> SporeP2pState {
+        let info = PeerInfo {
+            peer_id: "p".into(),
+            username: "u".into(),
+            track_count: 1,
+            total_bytes: 2,
+            ts,
+            libp2p: libp2p.map(|id| Libp2pInfo { libp2p_id: id.into(), addrs: vec!["/ip4/1.2.3.4/udp/1/quic-v1".into()] }),
+        };
+        SporeP2pState { peers: [("p".to_owned(), info)].into(), ..Default::default() }
+    }
+
+    #[test]
+    fn libp2p_info_merges_and_round_trips() {
+        let mut state = SporeP2pState::default();
+        merge(&mut state, peer(1, None)).unwrap();
+        merge(&mut state, peer(2, Some("12D3KooWa"))).unwrap();
+        assert_eq!(state.peers["p"].libp2p.as_ref().unwrap().libp2p_id, "12D3KooWa");
+        // Same timestamp, different libp2p info: order-independent result.
+        let (a, b) = (peer(3, Some("12D3KooWa")), peer(3, Some("12D3KooWb")));
+        let mut x = state.clone();
+        merge(&mut x, a.clone()).unwrap();
+        merge(&mut x, b.clone()).unwrap();
+        let mut y = state.clone();
+        merge(&mut y, b).unwrap();
+        merge(&mut y, a).unwrap();
+        assert_eq!(x, y);
+        // Old clients' entries (no libp2p field) still parse; ours serialize without it when unset.
+        let old: PeerInfo = serde_json::from_str(r#"{"peer_id":"p","username":"u","track_count":1,"total_bytes":2,"ts":1}"#).unwrap();
+        assert!(old.libp2p.is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("libp2p"));
+    }
+
+    #[test]
+    fn rejects_oversized_libp2p_info() {
+        let mut bad = peer(1, Some("12D3KooWa"));
+        bad.peers.get_mut("p").unwrap().libp2p.as_mut().unwrap().addrs = vec!["/x".into(); MAX_LIBP2P_ADDRS + 1];
+        assert!(merge(&mut SporeP2pState::default(), bad).is_err());
     }
 }

@@ -19,13 +19,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { createPeerConnection, usingLibp2p } from "./rtc";
 import { libp2p } from "./libp2p";
 import p2pWasmUrl from "../wasm/p2p_contract.wasm?url";
-import libp2pWasmUrl from "../wasm/libp2p_contract.wasm?url";
 import { SearchResult, Track } from "../types";
 
 export const DEFAULT_FREENET_WS_URL = "ws://127.0.0.1:7509/v1/contract/command";
 const DIRECTORY_ROOM_ID = "spore-p2p-directory-v1";
-/** Separate contract (libp2p-contract/) mapping Spore peers to libp2p PeerIds and addresses. */
-const LIBP2P_DIRECTORY_ID = "spore-libp2p-directory-v1";
 /** libp2p channels carry the opener's Spore peer id in their label (checked against the directory). */
 const LIBP2P_CHANNEL_PREFIX = "spore-p2p:";
 const LIBP2P_REPUBLISH_MS = 5 * 60_000;
@@ -48,6 +45,30 @@ export interface PeerInfo {
   track_count: number;
   total_bytes: number;
   ts: number;
+  /** Where the peer can be reached over libp2p (libp2p mode); absent for WebRTC-only peers. */
+  libp2p?: Libp2pInfo;
+}
+
+export interface Libp2pInfo {
+  libp2p_id: string;
+  addrs: string[];
+}
+
+/** Max addresses per peer, as enforced by the contract. */
+const LIBP2P_MAX_ADDRS = 16;
+/** Our libp2p info once libp2p mode is up; included whenever we publish our peer entry. */
+let ourLibp2p: Libp2pInfo | null = null;
+
+function peerEntry(peerId: string, username: string, shares: Track[], ts: number): PeerInfo {
+  const capped = shares.slice(0, 2000);
+  return {
+    peer_id: peerId,
+    username,
+    track_count: capped.length,
+    total_bytes: capped.reduce((acc, t) => acc + t.size_bytes, 0),
+    ts,
+    ...(ourLibp2p ? { libp2p: ourLibp2p } : {}),
+  };
 }
 
 export interface CatalogTrack {
@@ -302,36 +323,6 @@ async function putOrUpdateBytes(api: FreenetWsApi, wasmUrl: string, roomId: stri
   }
 }
 
-// --- libp2p directory (libp2p mode) ---
-
-export interface Libp2pEntry {
-  /** Spore peer id. */
-  peer_id: string;
-  libp2p_id: string;
-  addrs: string[];
-  ts: number;
-}
-
-/** Max addresses per entry, as enforced by the contract. */
-const LIBP2P_MAX_ADDRS = 16;
-
-async function publishLibp2pEntry(api: FreenetWsApi, entry: Libp2pEntry): Promise<void> {
-  const state = { peers: { [entry.peer_id]: { ...entry, addrs: entry.addrs.slice(0, LIBP2P_MAX_ADDRS) } } };
-  await putOrUpdateBytes(api, libp2pWasmUrl, LIBP2P_DIRECTORY_ID, enc.encode(JSON.stringify(state)));
-}
-
-async function fetchLibp2pEntry(api: FreenetWsApi, sporePeerId: string): Promise<Libp2pEntry | null> {
-  const { key } = await contractKey(libp2pWasmUrl, LIBP2P_DIRECTORY_ID);
-  const raw = await getRaw(api, key);
-  if (!raw) return null;
-  try {
-    const state = JSON.parse(dec.decode(toU8(raw))) as { peers?: Record<string, Libp2pEntry> };
-    return state.peers?.[sporePeerId] ?? null;
-  } catch {
-    return null;
-  }
-}
-
 // --- Public Catalog & Discovery API ---
 
 export async function publishCatalogToFreenet(
@@ -368,18 +359,7 @@ export async function publishCatalogToFreenet(
       },
     });
 
-    const totalBytes = capped.reduce((acc, t) => acc + t.size_bytes, 0);
-    await putOrUpdate(api, DIRECTORY_ROOM_ID, {
-      peers: {
-        [peerId]: {
-          peer_id: peerId,
-          username,
-          track_count: catalogTracks.length,
-          total_bytes: totalBytes,
-          ts,
-        },
-      },
-    });
+    await putOrUpdate(api, DIRECTORY_ROOM_ID, { peers: { [peerId]: peerEntry(peerId, username, shares, ts) } });
 
     return { publishedTracks: catalogTracks.length };
   } finally {
@@ -526,6 +506,8 @@ export class FreenetP2pNode {
   /** `pc` is the RTCPeerConnection, or for libp2p channels just something that closes the channel. */
   private peerChannels = new Map<string, { pc: { close(): void }; dc: RTCDataChannel }>();
   private libp2pTimer: ReturnType<typeof setInterval> | null = null;
+  /** Latest directory state, for looking up peers' libp2p info. */
+  private directory: SporeP2pState | null = null;
   private handledIncomingSignals = new Set<string>();
   private pendingOutgoingSignals = new Map<
     string,
@@ -598,21 +580,20 @@ export class FreenetP2pNode {
       // Wire it now so no message is lost, then drop it if the directory says that Spore peer
       // has a different libp2p identity (the label is only a claim).
       this.wireDataChannel(sporePeerId, { close: () => dc.close() }, dc);
-      if (this.api) {
-        void fetchLibp2pEntry(this.api, sporePeerId).then((entry) => {
-          if (entry && entry.libp2p_id !== libp2pPeer) {
-            console.warn(`[Spore P2P] libp2p peer ${libp2pPeer} claimed to be ${sporePeerId}; closing`);
-            dc.close();
-          }
-        });
-      }
+      void this.libp2pInfoOf(sporePeerId).then((info) => {
+        if (info && info.libp2p_id !== libp2pPeer) {
+          console.warn(`[Spore P2P] libp2p peer ${libp2pPeer} claimed to be ${sporePeerId}; closing`);
+          dc.close();
+        }
+      });
     };
     try {
       const info = await libp2p.start();
+      ourLibp2p = { libp2p_id: info.peerId, addrs: info.addrs.slice(0, LIBP2P_MAX_ADDRS) };
       const publish = () => {
         if (!this.api || this.stopped) return;
-        const entry = { peer_id: this.myPeerId, libp2p_id: info.peerId, addrs: info.addrs, ts: Date.now() };
-        void publishLibp2pEntry(this.api, entry).catch((err) =>
+        const entry = peerEntry(this.myPeerId, getStoredUsername(), this.getShares(), Date.now());
+        void putOrUpdate(this.api, DIRECTORY_ROOM_ID, { peers: { [this.myPeerId]: entry } }).catch((err) =>
           console.warn("[Spore P2P] publishing our libp2p addresses failed:", err)
         );
       };
@@ -654,6 +635,7 @@ export class FreenetP2pNode {
 
   private async handleDirectoryState(state: SporeP2pState): Promise<void> {
     if (this.stopped || !this.api) return;
+    this.directory = state;
 
     for (const [sigId, sig] of Object.entries(state.signals)) {
       // 1. Incoming offer for us
@@ -890,6 +872,15 @@ export class FreenetP2pNode {
     }
   }
 
+  /** A peer's libp2p info from the directory (refetched if we haven't seen the peer yet). */
+  private async libp2pInfoOf(sporePeerId: string): Promise<Libp2pInfo | null> {
+    if (!this.directory?.peers[sporePeerId] && this.api) {
+      const { key } = await p2pContractKey(DIRECTORY_ROOM_ID);
+      this.directory = (await getOrNull(this.api, key)) ?? this.directory;
+    }
+    return this.directory?.peers[sporePeerId]?.libp2p ?? null;
+  }
+
   private async getOrConnectChannel(targetPeerId: string): Promise<RTCDataChannel> {
     const existing = this.peerChannels.get(targetPeerId);
     if (existing && existing.dc.readyState === "open") {
@@ -904,7 +895,7 @@ export class FreenetP2pNode {
     }
 
     if (usingLibp2p()) {
-      const entry = await fetchLibp2pEntry(this.api, targetPeerId);
+      const entry = await this.libp2pInfoOf(targetPeerId);
       if (entry) {
         try {
           const dc = await libp2p.connect(entry.libp2p_id, entry.addrs, LIBP2P_CHANNEL_PREFIX + this.myPeerId);
