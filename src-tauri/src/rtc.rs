@@ -17,8 +17,9 @@ use tokio::sync::{watch, Mutex};
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::peer_connection::{
     register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
-    PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer,
-    RTCPeerConnectionState, RTCSessionDescription, Registry, SettingEngineBuilder,
+    PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceConnectionState, RTCIceGatheringState,
+    RTCIceServer, RTCPeerConnectionIceErrorEvent, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
+    RTCSessionDescription, RTCSignalingState, Registry, SettingEngineBuilder,
 };
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::media::Sample;
@@ -47,6 +48,15 @@ const FRAME_DURATION: Duration = Duration::from_millis(20);
 /// Gaps longer than this many lost packets aren't concealed; playback just resumes.
 const MAX_CONCEALED_FRAMES: u16 = 5;
 
+macro_rules! debug {
+    ($($arg:tt)*) => { eprintln!("[spore rtc] {}", format_args!($($arg)*)) };
+}
+
+/// Candidate lines in an SDP, for logging what ICE has to work with.
+fn candidates(sdp: &str) -> Vec<&str> {
+    sdp.lines().filter_map(|l| l.strip_prefix("a=candidate:")).collect()
+}
+
 /// Raw frame to JS: [channel id: u16 BE][is_text: u8][payload].
 fn message_frame(channel: u16, is_text: bool, payload: &[u8]) -> InvokeResponseBody {
     let mut frame = Vec::with_capacity(3 + payload.len());
@@ -70,6 +80,7 @@ enum RtcEvent {
 
 /// State shared between a peer's command handlers and its webrtc-rs event handler.
 struct Shared {
+    peer: u32,
     to_js: Channel<InvokeResponseBody>,
     channels: Mutex<HashMap<u16, Arc<dyn DataChannel>>>,
     next_channel: AtomicU16,
@@ -88,6 +99,7 @@ impl Shared {
     async fn adopt_channel(self: &Arc<Self>, dc: Arc<dyn DataChannel>, announce_label: Option<String>) -> u16 {
         let id = self.next_channel.fetch_add(1, Ordering::Relaxed);
         self.channels.lock().await.insert(id, dc.clone());
+        debug!("peer {} channel {id}: adopted (remote label {announce_label:?})", self.peer);
         if let Some(label) = announce_label {
             self.emit(RtcEvent::DataChannel { channel: id, label });
         }
@@ -95,7 +107,10 @@ impl Shared {
         tauri::async_runtime::spawn(async move {
             while let Some(event) = dc.poll().await {
                 match event {
-                    DataChannelEvent::OnOpen => shared.emit(RtcEvent::Open { channel: id }),
+                    DataChannelEvent::OnOpen => {
+                        debug!("peer {} channel {id}: open", shared.peer);
+                        shared.emit(RtcEvent::Open { channel: id })
+                    }
                     DataChannelEvent::OnMessage(msg) => {
                         if let Err(e) = shared.to_js.send(message_frame(id, msg.is_string, &msg.data)) {
                             eprintln!("[spore rtc] message to webview failed: {e}");
@@ -105,6 +120,7 @@ impl Shared {
                     _ => {}
                 }
             }
+            debug!("peer {} channel {id}: closed", shared.peer);
             shared.channels.lock().await.remove(&id);
             shared.emit(RtcEvent::Close { channel: id });
         });
@@ -116,13 +132,31 @@ struct Handler(Arc<Shared>);
 
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Handler {
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        debug!("peer {}: gathered candidate {}", self.0.peer, event.candidate);
+    }
+
+    async fn on_ice_candidate_error(&self, e: RTCPeerConnectionIceErrorEvent) {
+        debug!("peer {}: ICE candidate error {} {} ({}, from {}:{})", self.0.peer, e.error_code, e.error_text, e.url, e.address, e.port);
+    }
+
+    async fn on_signaling_state_change(&self, state: RTCSignalingState) {
+        debug!("peer {}: signaling {state}", self.0.peer);
+    }
+
+    async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
+        debug!("peer {}: ICE connection {state}", self.0.peer);
+    }
+
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        debug!("peer {}: ICE gathering {state}", self.0.peer);
         if state == RTCIceGatheringState::Complete {
             let _ = self.0.gathered.send(true);
         }
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        debug!("peer {}: connection {state}", self.0.peer);
         self.0.emit(RtcEvent::ConnectionState { state: state.to_string() });
     }
 
@@ -132,6 +166,7 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        debug!("peer {}: remote track", self.0.peer);
         self.0.emit(RtcEvent::Track);
         let shared = self.0.clone();
         tauri::async_runtime::spawn(async move {
@@ -147,6 +182,7 @@ async fn play_remote_audio(shared: &Shared, track: Arc<dyn TrackRemote>) -> Resu
     let mut decoder = opus::Decoder::new(OPUS_RATE, opus::Channels::Stereo).map_err(err)?;
     let mut pcm = vec![0i16; FRAME_SAMPLES * OPUS_CHANNELS * 6]; // room for Opus' max 120 ms frame
     let mut expected_seq: Option<u16> = None;
+    let (mut received, mut concealed, mut late) = (0u64, 0u64, 0u64);
     let deliver = |samples_per_channel: usize, pcm: &[i16]| {
         let bytes: Vec<u8> = pcm[..samples_per_channel * OPUS_CHANNELS].iter().flat_map(|s| s.to_le_bytes()).collect();
         if let Err(e) = shared.to_js.send(message_frame(AUDIO_FRAME_CHANNEL, false, &bytes)) {
@@ -160,15 +196,24 @@ async fn play_remote_audio(shared: &Shared, track: Arc<dyn TrackRemote>) -> Resu
                 if let Some(expected) = expected_seq {
                     let gap = seq.wrapping_sub(expected);
                     if gap >= 0x8000 {
+                        late += 1;
                         continue; // late or duplicate packet: its slot has already been played
                     }
                     // Conceal short losses with Opus PLC instead of a click/drop-out.
+                    if gap > 0 {
+                        debug!("peer {}: audio lost {gap} packet(s) before seq {seq}", shared.peer);
+                        concealed += gap.min(MAX_CONCEALED_FRAMES) as u64;
+                    }
                     for _ in 0..gap.min(MAX_CONCEALED_FRAMES) {
                         let n = decoder.decode(&[], &mut pcm, false).map_err(err)?;
                         deliver(n, &pcm);
                     }
                 }
+                if expected_seq.is_none() {
+                    debug!("peer {}: first audio packet, seq {seq}, pt {}", shared.peer, packet.header.payload_type);
+                }
                 expected_seq = Some(seq.wrapping_add(1));
+                received += 1;
                 match decoder.decode(&packet.payload, &mut pcm, false) {
                     Ok(n) => deliver(n, &pcm),
                     Err(e) => eprintln!("[spore rtc] dropping undecodable audio packet: {e}"),
@@ -178,6 +223,7 @@ async fn play_remote_audio(shared: &Shared, track: Arc<dyn TrackRemote>) -> Resu
             _ => {}
         }
     }
+    debug!("peer {}: remote audio ended ({received} packets, {concealed} concealed, {late} late)", shared.peer);
     Ok(())
 }
 
@@ -220,8 +266,15 @@ impl AudioSource {
             for (i, sink) in self.sinks.iter_mut().enumerate() {
                 if sink.payload_type.is_none() {
                     sink.payload_type = match sink.sender.get_parameters().await {
-                        Ok(params) => params.rtp_parameters.codecs.first().map(|c| c.payload_type),
-                        Err(_) => {
+                        Ok(params) => {
+                            let pt = params.rtp_parameters.codecs.first().map(|c| c.payload_type);
+                            if let Some(pt) = pt {
+                                debug!("audio sink ssrc {}: negotiated payload type {pt}", sink.ssrc);
+                            }
+                            pt
+                        }
+                        Err(e) => {
+                            debug!("audio sink ssrc {}: dropped, no sender parameters: {e}", sink.ssrc);
                             closed.push(i);
                             continue;
                         }
@@ -229,7 +282,8 @@ impl AudioSource {
                 }
                 let Some(pt) = sink.payload_type else { continue }; // not negotiated yet
                 let sample = Sample { data: data.clone(), duration: FRAME_DURATION, ..Sample::new(Instant::now()) };
-                if sink.track.sample_writer(sink.ssrc, pt).write_sample(&sample).await.is_err() {
+                if let Err(e) = sink.track.sample_writer(sink.ssrc, pt).write_sample(&sample).await {
+                    debug!("audio sink ssrc {}: dropped, write failed: {e}", sink.ssrc);
                     closed.push(i); // the listener's connection is gone
                 }
             }
@@ -274,8 +328,11 @@ pub async fn rtc_new_peer(
     ice_servers: Vec<String>,
     to_js: Channel<InvokeResponseBody>,
 ) -> Result<u32, String> {
+    let id = state.next_peer.fetch_add(1, Ordering::Relaxed);
+    debug!("peer {id}: new, ICE servers {ice_servers:?}");
     let (gathered, _) = watch::channel(false);
     let shared = Arc::new(Shared {
+        peer: id,
         to_js,
         channels: Mutex::new(HashMap::new()),
         next_channel: AtomicU16::new(0),
@@ -310,7 +367,6 @@ pub async fn rtc_new_peer(
         .await
         .map_err(err)?;
 
-    let id = state.next_peer.fetch_add(1, Ordering::Relaxed);
     state.peers.lock().await.insert(id, Arc::new(Peer { pc: Arc::new(pc), shared }));
     Ok(id)
 }
@@ -325,6 +381,7 @@ pub async fn rtc_create_data_channel(
     let peer = state.peer(peer).await?;
     let init = RTCDataChannelInit { ordered, ..Default::default() };
     let dc = peer.pc.create_data_channel(&label, Some(init)).await.map_err(err)?;
+    debug!("peer {}: created data channel {label:?} (ordered: {ordered})", peer.shared.peer);
     Ok(peer.shared.adopt_channel(dc, None).await)
 }
 
@@ -333,8 +390,13 @@ pub async fn rtc_create_data_channel(
 async fn finish_local_description(peer: &Peer, desc: RTCSessionDescription) -> Result<RTCSessionDescription, String> {
     let mut gathered = peer.shared.gathered.subscribe();
     peer.pc.set_local_description(desc).await.map_err(err)?;
-    let _ = tokio::time::timeout(ICE_GATHER_TIMEOUT, gathered.wait_for(|done| *done)).await;
-    peer.pc.local_description().await.ok_or_else(|| "No local description".to_string())
+    if tokio::time::timeout(ICE_GATHER_TIMEOUT, gathered.wait_for(|done| *done)).await.is_err() {
+        debug!("peer {}: ICE gathering timed out after {ICE_GATHER_TIMEOUT:?}, sending what we have", peer.shared.peer);
+    }
+    let desc = peer.pc.local_description().await.ok_or_else(|| "No local description".to_string())?;
+    let found = candidates(&desc.sdp);
+    debug!("peer {}: local {} with {} candidate(s): {found:?}", peer.shared.peer, desc.sdp_type, found.len());
+    Ok(desc)
 }
 
 #[tauri::command]
@@ -358,7 +420,12 @@ pub async fn rtc_set_remote_description(
     desc: RTCSessionDescription,
 ) -> Result<(), String> {
     let peer = state.peer(peer).await?;
-    peer.pc.set_remote_description(desc).await.map_err(err)
+    let found = candidates(&desc.sdp);
+    debug!("peer {}: remote {} with {} candidate(s): {found:?}", peer.shared.peer, desc.sdp_type, found.len());
+    peer.pc.set_remote_description(desc).await.map_err(|e| {
+        debug!("peer {}: setting remote description failed: {e}", peer.shared.peer);
+        err(e)
+    })
 }
 
 fn header<T: std::str::FromStr>(request: &Request<'_>, name: &str) -> Result<T, String> {
@@ -406,7 +473,10 @@ pub async fn rtc_close_channel(state: tauri::State<'_, RtcState>, peer: u32, cha
     let peer = state.peer(peer).await?;
     let dc = peer.shared.channels.lock().await.get(&channel).cloned();
     match dc {
-        Some(dc) => dc.close().await.map_err(err),
+        Some(dc) => {
+            debug!("peer {}: closing channel {channel}", peer.shared.peer);
+            dc.close().await.map_err(err)
+        }
         None => Ok(()), // already closed
     }
 }
@@ -416,6 +486,7 @@ pub async fn rtc_close_peer(state: tauri::State<'_, RtcState>, peer: u32) -> Res
     let Some(peer) = state.peers.lock().await.remove(&peer) else {
         return Ok(()); // already closed
     };
+    debug!("peer {}: closing", peer.shared.peer);
     peer.pc.close().await.map_err(err)
 }
 
@@ -427,6 +498,7 @@ pub async fn rtc_audio_source_new(state: tauri::State<'_, RtcState>) -> Result<u
     let source = AudioSource { encoder, pcm: Vec::new(), sinks: Vec::new() };
     let id = state.next_source.fetch_add(1, Ordering::Relaxed);
     state.sources.lock().await.insert(id, Arc::new(Mutex::new(source)));
+    debug!("audio source {id}: new");
     Ok(id)
 }
 
@@ -454,6 +526,7 @@ pub async fn rtc_add_audio_track(state: tauri::State<'_, RtcState>, peer: u32, s
         .map_err(err)?,
     );
     let sender = peer.pc.add_track(track.clone() as Arc<dyn TrackLocal>).await.map_err(err)?;
+    debug!("peer {}: added audio track ssrc {ssrc}", peer.shared.peer);
     source.lock().await.sinks.push(AudioSink { track, ssrc, sender, payload_type: None });
     Ok(())
 }
@@ -482,6 +555,7 @@ async fn push_audio(state: &RtcState, source_id: u32, bytes: &[u8]) -> Result<()
 #[tauri::command]
 pub async fn rtc_audio_source_close(state: tauri::State<'_, RtcState>, source: u32) -> Result<(), String> {
     state.sources.lock().await.remove(&source);
+    debug!("audio source {source}: closed");
     Ok(())
 }
 
