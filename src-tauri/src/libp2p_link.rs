@@ -29,6 +29,10 @@ const RESERVE_TIMEOUT: Duration = Duration::from_secs(20);
 const LEDGER_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 const ONION_PORT: u16 = 4001;
 
+macro_rules! debug {
+    ($($arg:tt)*) => { eprintln!("[spore libp2p] {}", format_args!($($arg)*)) };
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Libp2pSettings {
@@ -94,13 +98,17 @@ impl Shared {
                 break id;
             }
         };
+        let (peer, label) = (channel.peer(), channel.label().to_owned());
+        debug!("channel {id}: {label:?} with {peer}");
         let (mut reader, writer) = channel.split();
         self.writers.lock().expect("writers lock").insert(id, Arc::new(Mutex::new(Some(writer))));
         let shared = self.clone();
         tokio::spawn(async move {
+            let mut received = 0usize;
             loop {
                 match reader.recv().await {
                     Ok(Some(message)) if !message.is_empty() => {
+                        received += message.len();
                         let frame = message_frame(id, message[0] == 1, &message[1..]);
                         if let Err(e) = shared.to_js.send(frame) {
                             eprintln!("[spore libp2p] message to webview failed: {e}");
@@ -114,6 +122,7 @@ impl Shared {
                     }
                 }
             }
+            debug!("channel {id}: closed after receiving {received} bytes");
             shared.writers.lock().expect("writers lock").remove(&id);
             shared.emit(ToJs::Close { channel: id });
         });
@@ -146,7 +155,17 @@ impl Broadcast {
             let frame: Vec<i16> = self.pcm.drain(..frame_len).collect();
             let len = self.encoder.encode(&frame, &mut packet).map_err(|e| e.to_string())?;
             // A full queue means the listener can't keep up: drop this frame for them (live audio).
-            self.listeners.retain(|tx| !matches!(tx.try_send(packet[..len].to_vec()), Err(mpsc::error::TrySendError::Closed(_))));
+            self.listeners.retain(|tx| match tx.try_send(packet[..len].to_vec()) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    debug!("radio: listener can't keep up, dropping a frame for them");
+                    true
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    debug!("radio: listener gone");
+                    false
+                }
+            });
         }
         Ok(())
     }
@@ -154,11 +173,18 @@ impl Broadcast {
 
 /// Sends queued Opus frames to one listener; ends when they disconnect or the broadcast stops.
 fn add_radio_listener(shared: &Shared, channel: Channel) {
+    let peer = channel.peer();
     let (mut reader, mut writer): (ChannelReader, ChannelWriter) = channel.split();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(RADIO_QUEUE);
     match shared.broadcast.lock().expect("broadcast lock").as_mut() {
-        Some(broadcast) => broadcast.listeners.push(tx),
-        None => return, // not broadcasting: dropping the channel closes it
+        Some(broadcast) => {
+            broadcast.listeners.push(tx);
+            debug!("radio: {peer} tuned in ({} listening)", broadcast.listeners.len());
+        }
+        None => {
+            debug!("radio: {peer} tried to tune in, but we're not broadcasting");
+            return; // dropping the channel closes it
+        }
     }
     tokio::spawn(async move {
         loop {
@@ -176,6 +202,7 @@ fn add_radio_listener(shared: &Shared, channel: Channel) {
             }
         }
         let _ = writer.close().await;
+        debug!("radio: stopped sending to {peer}");
     });
 }
 
@@ -272,6 +299,7 @@ async fn start_node(
     to_js: JsChannel<InvokeResponseBody>,
 ) -> Result<(Running, Libp2pInfo), String> {
     std::fs::create_dir_all(&data_dir).map_err(err)?;
+    debug!("starting: {settings:?}, data in {}", data_dir.display());
     let keypair = load_or_create_keypair(&data_dir.join("identity.key"))?;
     let ledger_path = data_dir.join("ledger.json");
 
@@ -292,7 +320,9 @@ async fn start_node(
     };
     config.ledger = load_ledger(&ledger_path);
 
+    let started = std::time::Instant::now();
     let (node, mut events, mut incoming) = Node::start(config).await.map_err(err)?;
+    debug!("node {} up in {:?}", node.peer_id(), started.elapsed());
     let shared = Shared {
         node: node.clone(),
         to_js,
@@ -311,8 +341,12 @@ async fn start_node(
                     .and_then(|r| r.map_err(err)),
                 Err(e) => Err(e.to_string()),
             };
-            if let Err(e) = result {
-                warnings.push(format!("relay {relay}: {e}"));
+            match result {
+                Ok(circuit) => debug!("reserved a slot on relay: {circuit}"),
+                Err(e) => {
+                    debug!("relay {relay} refused a reservation: {e}");
+                    warnings.push(format!("relay {relay}: {e}"));
+                }
             }
         }
     }
@@ -323,13 +357,24 @@ async fn start_node(
         .into_iter()
         .filter(|a| !is_loopback(a))
         .map(|a| a.to_string())
-        .collect();
+        .collect::<Vec<_>>();
+    debug!("publishing {} address(es): {addrs:?}", addrs.len());
 
     let tasks = vec![
         tokio::spawn({
             let shared = shared.clone();
             async move {
+                // AutoNAT re-probes every few seconds; only log when an address' reachability changes.
+                let mut reachability: HashMap<Multiaddr, bool> = HashMap::new();
                 while let Some(event) = events.recv().await {
+                    match &event {
+                        Event::Reachability { addr, reachable } => {
+                            if reachability.insert(addr.clone(), *reachable) != Some(*reachable) {
+                                debug!("{addr} is {}reachable from outside", if *reachable { "" } else { "not " });
+                            }
+                        }
+                        other => debug!("{other:?}"),
+                    }
                     let event = match event {
                         Event::Connected { peer, relayed, addr } => {
                             ToJs::Connected { peer: peer.to_string(), relayed, addr: addr.to_string() }
@@ -380,6 +425,7 @@ fn is_loopback(addr: &Multiaddr) -> bool {
 
 async fn stop(state: &Libp2pState) {
     if let Some(running) = state.running.lock().await.take() {
+        debug!("stopping node {}", running.shared.node.peer_id());
         running.save_ledger();
         for task in running.tasks.into_iter().chain(running.listening) {
             task.abort();
@@ -398,14 +444,24 @@ pub async fn libp2p_stop(state: tauri::State<'_, Libp2pState>) -> Result<(), Str
 pub async fn libp2p_dial(state: tauri::State<'_, Libp2pState>, peer: String, addrs: Vec<String>) -> Result<(), String> {
     let shared = state.shared().await?;
     let peer: PeerId = peer.parse().map_err(err)?;
-    shared.node.dial(peer, parse_addrs(&addrs)?).await.map_err(err)
+    debug!("dialling {peer} at {addrs:?}");
+    let started = std::time::Instant::now();
+    let result = shared.node.dial(peer, parse_addrs(&addrs)?).await.map_err(err);
+    match &result {
+        Ok(()) => debug!("connected to {peer} in {:?}", started.elapsed()),
+        Err(e) => debug!("dialling {peer} failed after {:?}: {e}", started.elapsed()),
+    }
+    result
 }
 
 #[tauri::command]
 pub async fn libp2p_open_channel(state: tauri::State<'_, Libp2pState>, peer: String, label: String) -> Result<u16, String> {
     let shared = state.shared().await?;
     let peer: PeerId = peer.parse().map_err(err)?;
-    let channel = shared.node.open_channel(peer, &label).await.map_err(err)?;
+    let channel = shared.node.open_channel(peer, &label).await.map_err(|e| {
+        debug!("opening channel {label:?} to {peer} failed: {e}");
+        err(e)
+    })?;
     Ok(shared.adopt(channel))
 }
 
@@ -449,6 +505,7 @@ pub async fn libp2p_radio_start(state: tauri::State<'_, Libp2pState>) -> Result<
     let mut encoder = opus::Encoder::new(OPUS_RATE, opus::Channels::Stereo, opus::Application::Audio).map_err(err)?;
     encoder.set_bitrate(opus::Bitrate::Bits(128_000)).map_err(err)?;
     *shared.broadcast.lock().expect("broadcast lock") = Some(Broadcast { encoder, pcm: Vec::new(), listeners: Vec::new() });
+    debug!("radio: broadcasting");
     Ok(())
 }
 
@@ -468,6 +525,7 @@ pub async fn libp2p_radio_push(state: tauri::State<'_, Libp2pState>, request: Re
 pub async fn libp2p_radio_stop(state: tauri::State<'_, Libp2pState>) -> Result<(), String> {
     // Dropping the broadcast drops every listener queue, which ends their sender tasks.
     state.shared().await?.broadcast.lock().expect("broadcast lock").take();
+    debug!("radio: broadcast stopped");
     Ok(())
 }
 
@@ -476,13 +534,22 @@ pub async fn libp2p_radio_stop(state: tauri::State<'_, Libp2pState>) -> Result<(
 pub async fn libp2p_radio_listen(state: tauri::State<'_, Libp2pState>, peer: String, addrs: Vec<String>) -> Result<(), String> {
     let shared = state.shared().await?;
     let peer: PeerId = peer.parse().map_err(err)?;
-    shared.node.dial(peer, parse_addrs(&addrs)?).await.map_err(err)?;
+    debug!("radio: tuning in to {peer} at {addrs:?}");
+    shared.node.dial(peer, parse_addrs(&addrs)?).await.map_err(|e| {
+        debug!("radio: dialling {peer} failed: {e}");
+        err(e)
+    })?;
     let channel = shared.node.open_channel(peer, RADIO_LABEL).await.map_err(err)?;
     let mut decoder = opus::Decoder::new(OPUS_RATE, opus::Channels::Stereo).map_err(err)?;
     let task = tokio::spawn(async move {
         let (mut reader, _writer) = channel.split(); // keep the writer: dropping it closes our side
         let mut pcm = vec![0i16; FRAME_SAMPLES * OPUS_CHANNELS * 6]; // room for Opus' max 120 ms frame
+        let mut packets = 0u64;
         while let Ok(Some(packet)) = reader.recv().await {
+            packets += 1;
+            if packets == 1 {
+                debug!("radio: first packet from {peer}");
+            }
             match decoder.decode(&packet, &mut pcm, false) {
                 Ok(n) => {
                     let bytes: Vec<u8> = pcm[..n * OPUS_CHANNELS].iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -493,6 +560,7 @@ pub async fn libp2p_radio_listen(state: tauri::State<'_, Libp2pState>, peer: Str
                 Err(e) => eprintln!("[spore libp2p] dropping undecodable radio packet: {e}"),
             }
         }
+        debug!("radio: {peer}'s broadcast ended after {packets} packets");
         shared.emit(ToJs::RadioEnded);
     });
     if let Some(previous) = state.running.lock().await.as_mut().and_then(|r| r.listening.replace(task)) {

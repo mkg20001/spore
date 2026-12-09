@@ -156,6 +156,16 @@ fn configure_webkitgtk_media(webview: tauri::webview::PlatformWebview) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // libp2p-rtc (and libp2p, Arti) log through `tracing`. RUST_LOG overrides the default, e.g.
+    // RUST_LOG=info,libp2p_rtc=trace,libp2p_dcutr=debug,libp2p_relay=debug
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,libp2p_rtc=debug")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(rtc::RtcState::default())
