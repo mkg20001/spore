@@ -11,11 +11,14 @@
     "build:app": "npm run build && tauri build",
     "build:debug": "tauri build --debug",
     "preview:landing": "npx serve docs",
-    "publish:freenet": "freenet publish --contract-type webapp docs/"
+    "publish:freenet": "freenet publish --contract-type webapp docs/",
+    "test:retries": "node scripts/test-download-retries.mjs",
+    "test:rtc-interop": "node scripts/test-rtc-interop.mjs"
   },
   "dependencies": {
     "@freenetorg/freenet-stdlib": "^0.4.0",
     "@noble/hashes": "^2.4.0",
+    "@tanstack/react-virtual": "^3.14.31",
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-opener": "^2",
     "lucide-react": "^1.72.0",

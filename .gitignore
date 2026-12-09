@@ -33,3 +33,6 @@ release
 target/
 p2p-contract/target/
 radio-contract/target/
+
+# Nix build output
+result

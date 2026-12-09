@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
-import { Search, ArrowDownUp, HardDrive, Radio, Shield } from 'lucide-react';
+import { Search, ArrowDownUp, HardDrive, Radio, Shield, Settings } from 'lucide-react';
+import { SettingsView } from './components/SettingsView';
 import { invoke } from '@tauri-apps/api/core';
 import { Track, SearchResult, TransferItem } from './types';
 import { SearchView } from './components/SearchView';
@@ -19,26 +20,21 @@ import {
   setStoredUsername,
 } from './lib/freenetP2p';
 
-const SHARES_STORAGE_KEY = 'spore_shares_v1';
-const loadStoredShares = (): Track[] => {
-  try {
-    const raw = localStorage.getItem(SHARES_STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as Track[]) : [];
-  } catch {
-    return [];
-  }
-};
+// Old location of the library; migrated once into the Rust-managed library.json.
+const LEGACY_SHARES_KEY = 'spore_shares_v1';
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<'search' | 'transfers' | 'shares' | 'radio'>('shares');
+  const [activeTab, setActiveTab] = useState<'search' | 'transfers' | 'shares' | 'radio' | 'settings'>('shares');
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
-  const [shares, setShares] = useState<Track[]>(loadStoredShares);
+  const [shares, setShares] = useState<Track[]>([]);
+  const [libraryLoaded, setLibraryLoaded] = useState(false);
   const [networkPeers, setNetworkPeers] = useState<PeerInfo[]>([]);
   const [networkResults, setNetworkResults] = useState<SearchResult[]>([]);
   const [isSyncingNetwork, setIsSyncingNetwork] = useState(false);
   const [lastQuery, setLastQuery] = useState('');
+  const [searchFormat, setSearchFormat] = useState('ALL');
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [browsingUser, setBrowsingUser] = useState<string | null>(null);
   const [broadcastStream, setBroadcastStream] = useState<MediaStream | null>(null);
@@ -81,10 +77,23 @@ export function App() {
   // Scanning a folder is slow (ID3/FLAC parsing + BLAKE3 hashing over a whole library): keep the result past a
   // restart instead of asking for it again every time the app opens.
   useEffect(() => {
-    try {
-      localStorage.setItem(SHARES_STORAGE_KEY, JSON.stringify(shares));
-    } catch {}
-  }, [shares]);
+    invoke<Track[] | null>('load_library')
+      .then((saved) => {
+        const legacy = saved ? null : localStorage.getItem(LEGACY_SHARES_KEY);
+        if (saved) setShares(saved);
+        else if (legacy) setShares(JSON.parse(legacy) as Track[]);
+        setLibraryLoaded(true);
+      })
+      // Leave libraryLoaded false: saving now would overwrite the unreadable library with an empty one.
+      .catch((err) => console.error('Failed to load library, not saving changes this session:', err));
+  }, []);
+
+  useEffect(() => {
+    if (!libraryLoaded) return;
+    invoke('save_library', { tracks: shares })
+      .then(() => localStorage.removeItem(LEGACY_SHARES_KEY))
+      .catch((err) => console.error('Failed to save library:', err));
+  }, [shares, libraryLoaded]);
 
   useEffect(() => {
     if (radioQueue.length === 0 && shares.length > 0) {
@@ -299,16 +308,28 @@ export function App() {
       track: res.track,
     };
     setTransfers((prev) => [newItem, ...prev]);
+    runDownload(newItem, 0);
+  };
 
-    void p2pNodeRef.current?.startDownload(transferId, res.peerId, res.track, downloadDir, {
+  const runDownload = (target: TransferItem, resumeFrom: number) => {
+    const transferId = target.id;
+    const update = (fn: (item: TransferItem) => TransferItem) =>
+      setTransfers((prev) => prev.map((item) => (item.id === transferId ? fn(item) : item)));
+
+    void p2pNodeRef.current?.startDownload(transferId, target.peerId!, target.track, downloadDir, {
       onProgress: (transferredBytes, speedBps, etaSecs) => {
-        setTransfers((prev) =>
-          prev.map((item) => {
-            if (item.id !== transferId) return item;
-            const pct = item.track.size_bytes > 0 ? Math.min(100, (transferredBytes / item.track.size_bytes) * 100) : 0;
-            return { ...item, transferredBytes, progressPercent: pct, speedBps, etaSecs, status: 'transferring' };
-          })
-        );
+        update((item) => {
+          const pct = item.track.size_bytes > 0 ? Math.min(100, (transferredBytes / item.track.size_bytes) * 100) : 0;
+          return { ...item, transferredBytes, progressPercent: pct, speedBps, etaSecs, status: 'transferring', error: undefined };
+        });
+      },
+      onRetry: (attempt, maxRetries, delayMs, error) => {
+        update((item) => ({
+          ...item,
+          status: 'queued',
+          speedBps: 0,
+          error: `Retry ${attempt}/${maxRetries} in ${Math.round(delayMs / 1000)}s: ${error}`,
+        }));
       },
       onComplete: (localPath) => {
         setTransfers((prev) =>
@@ -327,11 +348,19 @@ export function App() {
         );
       },
       onError: (error) => {
-        setTransfers((prev) =>
-          prev.map((item) => (item.id === transferId ? { ...item, status: 'failed', error } : item))
-        );
+        update((item) => ({ ...item, status: 'failed', speedBps: 0, error }));
       },
-    });
+    }, resumeFrom);
+  };
+
+  // Manual retry once automatic retries are used up; resumes from what is already on disk.
+  const handleRetryTransfer = (id: string) => {
+    const target = transfers.find((t) => t.id === id);
+    if (!target || target.type !== 'download' || !target.peerId) return;
+    setTransfers((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, status: 'queued', error: undefined } : t))
+    );
+    runDownload(target, target.transferredBytes);
   };
 
   const handleTogglePause = (id: string) => {
@@ -429,6 +458,19 @@ export function App() {
               </span>
             )}
           </button>
+
+          <button
+            onClick={() => setActiveTab('settings')}
+            title="Settings"
+            aria-label="Settings"
+            className={`p-1.5 rounded flex items-center transition-colors cursor-pointer ${
+              activeTab === 'settings'
+                ? 'bg-neutral-800 text-emerald-400 border border-neutral-700 shadow-inner'
+                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800/60'
+            }`}
+          >
+            <Settings className="w-4 h-4" />
+          </button>
         </nav>
 
         {/* Freenet Status & Identity */}
@@ -456,10 +498,15 @@ export function App() {
 
       {/* Main Tab Viewport */}
       <main className="flex-1 overflow-y-auto relative flex flex-col">
+        {activeTab === 'settings' && <SettingsView />}
+
         {activeTab === 'search' && (
           <SearchView
             results={searchResults}
+            query={lastQuery}
             onSearch={handleSearch}
+            filterFormat={searchFormat}
+            onFilterFormatChange={setSearchFormat}
             onSyncNetwork={handleSyncNetwork}
             isSyncingNetwork={isSyncingNetwork}
             networkPeersCount={networkPeers.filter((p) => p.peer_id !== myPeerId).length}
@@ -477,6 +524,7 @@ export function App() {
             onChangeDownloadDir={setDownloadDir}
             onTogglePause={handleTogglePause}
             onCancelTransfer={handleCancelTransfer}
+            onRetryTransfer={handleRetryTransfer}
             onClearCompleted={handleClearCompleted}
             onPlayTrack={handlePlayTrack}
           />

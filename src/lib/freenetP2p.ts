@@ -16,6 +16,7 @@ import { ContractCodeT } from "@freenetorg/freenet-stdlib/common";
 import { RelatedContractsT } from "@freenetorg/freenet-stdlib/client-request";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { invoke } from "@tauri-apps/api/core";
+import { createPeerConnection } from "./rtc";
 import p2pWasmUrl from "../wasm/p2p_contract.wasm?url";
 import { SearchResult, Track } from "../types";
 
@@ -432,8 +433,14 @@ function waitIceGatheringComplete(pc: RTCPeerConnection): Promise<void> {
 export interface DownloadCallbacks {
   onProgress: (transferredBytes: number, speedBps: number, etaSecs: number) => void;
   onComplete: (localPath: string) => void;
+  /** A failed attempt will be retried after `delayMs`. */
+  onRetry: (attempt: number, maxRetries: number, delayMs: number, err: string) => void;
+  /** Final failure: retries are exhausted or the error can't be fixed by retrying. */
   onError: (err: string) => void;
 }
+
+export const MAX_DOWNLOAD_RETRIES = 3;
+const retryDelayMs = (attempt: number) => 2000 * 2 ** (attempt - 1); // 2s, 4s, 8s
 
 export interface UploadEventCallbacks {
   onUploadStart: (transferId: string, peerUser: string, peerId: string, track: Track) => void;
@@ -444,7 +451,10 @@ export interface UploadEventCallbacks {
 
 interface ActiveDownload {
   transferId: string;
+  targetPeerId: string;
   track: Track;
+  attempt: number;
+  retryTimer?: ReturnType<typeof setTimeout>;
   destDir: string;
   receivedBytes: number;
   lastTickTime: number;
@@ -570,7 +580,7 @@ export class FreenetP2pNode {
 
   private async acceptOffer(sigId: string, sig: P2pSignal): Promise<void> {
     if (!this.api || !sig.offer) return;
-    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const pc = createPeerConnection(RTC_CONFIG);
 
     pc.ondatachannel = (ev) => {
       const dc = ev.channel;
@@ -635,7 +645,12 @@ export class FreenetP2pNode {
 
     dc.onclose = () => {
       const cur = this.peerChannels.get(remotePeerId);
-      if (cur?.dc === dc) this.peerChannels.delete(remotePeerId);
+      if (cur?.dc !== dc) return;
+      this.peerChannels.delete(remotePeerId);
+      // Without this, a peer dropping mid-transfer leaves its downloads "transferring" forever.
+      for (const dl of this.activeDownloads.values()) {
+        if (dl.targetPeerId === remotePeerId) this.failDownload(dl.transferId, "Peer connection closed");
+      }
     };
 
     dc.onmessage = (ev) => {
@@ -673,23 +688,21 @@ export class FreenetP2pNode {
     } else if (msg.type === "file_done" && msg.transferId) {
       const dl = this.activeDownloads.get(msg.transferId);
       if (!dl || dl.cancelled) return;
-      this.activeDownloads.delete(msg.transferId);
       try {
         const finalPath = await invoke<string>("finalize_download", {
           destDir: dl.destDir,
           filename: dl.track.filename,
           expectedBlake3: dl.track.blake3_hash,
         });
+        this.activeDownloads.delete(msg.transferId);
         dl.callbacks.onComplete(finalPath);
       } catch (err) {
-        dl.callbacks.onError(err instanceof Error ? err.message : String(err));
+        // Hash mismatch or missing .part: the partial data can't be trusted, start over.
+        this.failDownload(msg.transferId, err instanceof Error ? err.message : String(err), { restartFromZero: true });
       }
     } else if (msg.type === "file_error" && msg.transferId) {
-      const dl = this.activeDownloads.get(msg.transferId);
-      if (dl) {
-        this.activeDownloads.delete(msg.transferId);
-        dl.callbacks.onError(msg.error || "Remote peer failed to send file");
-      }
+      const error = msg.error || "Remote peer failed to send file";
+      this.failDownload(msg.transferId, error, { fatal: error === "Track not found on peer" });
     }
   }
 
@@ -778,8 +791,7 @@ export class FreenetP2pNode {
         dl.lastTickBytes = dl.receivedBytes;
       }
     } catch (err) {
-      this.activeDownloads.delete(transferId);
-      dl.callbacks.onError(err instanceof Error ? err.message : String(err));
+      this.failDownload(transferId, err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -796,7 +808,7 @@ export class FreenetP2pNode {
       throw new Error("Freenet node not connected");
     }
 
-    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const pc = createPeerConnection(RTC_CONFIG);
     const dc = pc.createDataChannel("spore-p2p", { ordered: true });
     dc.binaryType = "arraybuffer";
 
@@ -849,47 +861,93 @@ export class FreenetP2pNode {
     });
   }
 
+  /**
+   * Starts (or, with `resumeFrom`, resumes) a download. Failed attempts are retried automatically,
+   * resuming from the bytes already written to the .part file.
+   */
   async startDownload(
     transferId: string,
     targetPeerId: string,
     track: Track,
     destDir: string,
-    callbacks: DownloadCallbacks
+    callbacks: DownloadCallbacks,
+    resumeFrom = 0
   ): Promise<void> {
-    this.activeDownloads.set(transferId, {
+    const dl: ActiveDownload = {
       transferId,
+      targetPeerId,
       track,
+      attempt: 0,
       destDir,
-      receivedBytes: 0,
+      receivedBytes: resumeFrom,
       lastTickTime: performance.now(),
-      lastTickBytes: 0,
+      lastTickBytes: resumeFrom,
       paused: false,
       cancelled: false,
       callbacks,
-    });
+    };
+    this.activeDownloads.set(transferId, dl);
+    await this.requestFile(dl);
+  }
 
+  private async requestFile(dl: ActiveDownload): Promise<void> {
     try {
-      const dc = await this.getOrConnectChannel(targetPeerId);
-      const dl = this.activeDownloads.get(transferId);
-      if (!dl || dl.cancelled) return;
+      const dc = await this.getOrConnectChannel(dl.targetPeerId);
+      if (dl.cancelled || this.activeDownloads.get(dl.transferId) !== dl) return;
       dc.send(
         JSON.stringify({
           type: "request_file",
-          transferId,
-          blake3_hash: track.blake3_hash,
-          offset: 0,
+          transferId: dl.transferId,
+          blake3_hash: dl.track.blake3_hash,
+          offset: dl.receivedBytes,
         })
       );
     } catch (err) {
-      this.activeDownloads.delete(transferId);
-      callbacks.onError(err instanceof Error ? err.message : String(err));
+      this.failDownload(dl.transferId, err instanceof Error ? err.message : String(err));
     }
+  }
+
+  /** Schedules a retry with backoff, or reports the final failure. */
+  private failDownload(
+    transferId: string,
+    err: string,
+    opts: { fatal?: boolean; restartFromZero?: boolean } = {}
+  ): void {
+    const dl = this.activeDownloads.get(transferId);
+    // A retry is already pending (e.g. channel close right after a chunk error): one failure, one retry.
+    if (!dl || dl.cancelled || dl.retryTimer) return;
+
+    if (opts.fatal || dl.attempt >= MAX_DOWNLOAD_RETRIES) {
+      this.activeDownloads.delete(transferId);
+      dl.callbacks.onError(dl.attempt > 0 ? `${err} (after ${dl.attempt} retries)` : err);
+      return;
+    }
+
+    dl.attempt += 1;
+    const delayMs = retryDelayMs(dl.attempt);
+    dl.callbacks.onRetry(dl.attempt, MAX_DOWNLOAD_RETRIES, delayMs, err);
+    dl.retryTimer = setTimeout(async () => {
+      if (opts.restartFromZero) {
+        dl.receivedBytes = 0;
+        dl.lastTickBytes = 0;
+        try {
+          await invoke("cancel_download_part", { destDir: dl.destDir, filename: dl.track.filename });
+        } catch (e) {
+          console.error("[Spore P2P] Could not remove bad .part file before retry:", e);
+        }
+      }
+      dl.retryTimer = undefined;
+      if (dl.cancelled) return;
+      dl.lastTickTime = performance.now();
+      void this.requestFile(dl);
+    }, delayMs);
   }
 
   cancelDownload(transferId: string, targetPeerId?: string, destDir?: string, filename?: string): void {
     const dl = this.activeDownloads.get(transferId);
     if (dl) {
       dl.cancelled = true;
+      clearTimeout(dl.retryTimer);
       this.activeDownloads.delete(transferId);
     }
     if (targetPeerId) {

@@ -1,10 +1,15 @@
-import { useState, FC } from 'react';
+import { useState, useRef, FC } from 'react';
+import { useVirtualRows } from '../lib/useVirtualRows';
 import { Search, Download, FolderSearch, Play, X, SlidersHorizontal, Check, Disc, RefreshCw } from 'lucide-react';
 import { SearchResult, Track } from '../types';
 
 interface SearchViewProps {
   results: SearchResult[];
+  // Query and format filter live in App so they survive switching tabs, like the results do.
+  query: string;
   onSearch: (query: string) => void;
+  filterFormat: string;
+  onFilterFormatChange: (format: string) => void;
   onSyncNetwork: () => Promise<void>;
   isSyncingNetwork: boolean;
   networkPeersCount: number;
@@ -16,7 +21,10 @@ interface SearchViewProps {
 
 export const SearchView: FC<SearchViewProps> = ({
   results,
+  query,
   onSearch,
+  filterFormat,
+  onFilterFormatChange: setFilterFormat,
   onSyncNetwork,
   isSyncingNetwork,
   networkPeersCount,
@@ -25,8 +33,6 @@ export const SearchView: FC<SearchViewProps> = ({
   onDownloadTrack,
   onBrowseUser,
 }) => {
-  const [query, setQuery] = useState('');
-  const [filterFormat, setFilterFormat] = useState('ALL');
   const [downloadedIds, setDownloadedIds] = useState<Set<string>>(new Set());
 
   const formats = ['ALL', 'FLAC', 'MP3', 'WAV', 'EXTRAS'];
@@ -48,6 +54,9 @@ export const SearchView: FC<SearchViewProps> = ({
 
     return matchesQuery && matchesFormat;
   });
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const { rows: virtualRows, padTop, padBottom, measureRef } = useVirtualRows(filteredResults.length, scrollRef, 34);
 
   const formatSize = (bytes: number) => {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -80,19 +89,13 @@ export const SearchView: FC<SearchViewProps> = ({
             type="text"
             placeholder="Search artist, track, album, label or user on Freenet network..."
             value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              onSearch(e.target.value);
-            }}
+            onChange={(e) => onSearch(e.target.value)}
             onKeyDown={handleKeyDown}
             className="w-full bg-neutral-950 border border-neutral-800 rounded-md pl-9 pr-8 py-1.5 text-xs text-neutral-100 placeholder:text-neutral-500 focus:outline-none focus:border-emerald-500/70 focus:ring-1 focus:ring-emerald-500/40 font-sans"
           />
           {query && (
             <button
-              onClick={() => {
-                setQuery('');
-                onSearch('');
-              }}
+              onClick={() => onSearch('')}
               className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-neutral-200 cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
@@ -136,7 +139,7 @@ export const SearchView: FC<SearchViewProps> = ({
       </div>
 
       {/* Results Table */}
-      <div className="flex-1 overflow-auto">
+      <div ref={scrollRef} className="flex-1 overflow-auto">
         {filteredResults.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center p-8 select-none">
             <div className="w-12 h-12 rounded-full bg-neutral-900 border border-neutral-800 flex items-center justify-center mb-3 text-neutral-600">
@@ -170,11 +173,15 @@ export const SearchView: FC<SearchViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-900 font-mono">
-              {filteredResults.map((res) => {
+              {padTop > 0 && <tr style={{ height: padTop }} />}
+              {virtualRows.map(({ index }) => {
+                const res = filteredResults[index];
                 const isDownloaded = downloadedIds.has(res.id);
                 return (
                   <tr
                     key={res.id}
+                    data-index={index}
+                    ref={measureRef}
                     className="hover:bg-neutral-900/60 transition-colors group cursor-pointer"
                     onDoubleClick={() => handleDownload(res)}
                   >
@@ -270,6 +277,7 @@ export const SearchView: FC<SearchViewProps> = ({
                   </tr>
                 );
               })}
+              {padBottom > 0 && <tr style={{ height: padBottom }} />}
             </tbody>
           </table>
         )}

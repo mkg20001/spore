@@ -5,6 +5,8 @@
 //
 // shortcut: STUN-only (stun.l.google.com), no TURN relay, so a connection between two peers both behind
 // symmetric NAT can fail to establish. Upgrade: add a TURN server to RTC_CONFIG when that happens often.
+import { createPeerConnection } from "./rtc";
+
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
 };
@@ -37,7 +39,7 @@ function waitIceGatheringComplete(pc: RTCPeerConnection): Promise<void> {
 
 /** Broadcaster side: start one connection for one listener, offering `stream` (see captureBroadcastStream). */
 export async function createRadioOffer(stream: MediaStream): Promise<{ pc: RTCPeerConnection; inviteCode: string }> {
-  const pc = new RTCPeerConnection(RTC_CONFIG);
+  const pc = createPeerConnection(RTC_CONFIG);
   for (const track of stream.getTracks()) pc.addTrack(track, stream);
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
@@ -55,7 +57,7 @@ export async function completeRadioOffer(pc: RTCPeerConnection, answerCode: stri
 export async function joinRadioOffer(
   inviteCode: string
 ): Promise<{ pc: RTCPeerConnection; answerCode: string; remoteStream: Promise<MediaStream> }> {
-  const pc = new RTCPeerConnection(RTC_CONFIG);
+  const pc = createPeerConnection(RTC_CONFIG);
   const remoteStream = new Promise<MediaStream>((resolve) => {
     pc.addEventListener("track", (e) => resolve(e.streams[0]), { once: true });
   });
