@@ -218,7 +218,10 @@ export const RadioView: FC<RadioViewProps> = ({
       setJoinState(pc.connectionState);
       setJoinAnswerCode(answerCode);
       remoteStream.then((stream) => {
-        if (remoteAudioRef.current) remoteAudioRef.current.srcObject = stream;
+        if (remoteAudioRef.current) {
+          remoteAudioRef.current.srcObject = stream;
+          void remoteAudioRef.current.play().catch((e) => console.warn('[radio] play() failed:', e));
+        }
       });
     } catch (err) {
       setJoinError(err instanceof Error ? err.message : 'That invite code looks invalid or expired.');

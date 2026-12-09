@@ -54,9 +54,14 @@ const BLOCK = 2048; // ~43 ms per callback: slack for main-thread hiccups
 
 export function newAudioContext(): AudioContext {
   const ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
-  // Contexts created outside a click may start suspended; resume now and on the next interaction.
-  void ctx.resume();
-  const unlock = () => void ctx.resume();
+  // Contexts created outside a click start suspended in WebKit and render nothing; create them inside
+  // the click handler (before any await). As a fallback, resume on the next interaction.
+  ctx.onstatechange = () => console.info(`[audio] context ${ctx.state}`);
+  const resume = () => {
+    if (ctx.state === 'suspended') ctx.resume().catch((e) => console.warn('[audio] resume failed:', e));
+  };
+  resume();
+  const unlock = resume;
   document.addEventListener('pointerdown', unlock, { once: true });
   document.addEventListener('keydown', unlock, { once: true });
   return ctx;

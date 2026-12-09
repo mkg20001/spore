@@ -91,8 +91,13 @@ class Libp2pLink {
   private readonly channels = new Map<number, RustDataChannel>();
   /** Called for channels remote peers open. */
   onChannel: ((dc: RTCDataChannel, peer: string, label: string) => void) | null = null;
-  private player: { ctx: AudioContext; push: (pcm: Int16Array) => void; session: Libp2pRadioSession } | null = null;
-  private broadcast: { users: number; stopTap: () => void } | null = null;
+  private player: {
+    ctx: AudioContext;
+    push: (pcm: Int16Array) => void;
+    session: Libp2pRadioSession;
+    frames: number;
+  } | null = null;
+  private broadcast: { users: number; stopTap: () => void; ready: Promise<unknown> } | null = null;
 
   /** Starts the node (once; later calls return the same info). */
   start(): Promise<Libp2pInfo> {
@@ -143,34 +148,49 @@ class Libp2pLink {
     return dc as unknown as RTCDataChannel;
   }
 
-  /** Broadcasts `stream` to every listener that tunes in; release with the returned function. */
-  async acquireBroadcast(stream: MediaStream): Promise<() => void> {
-    await this.start();
+  /**
+   * Broadcasts `stream` to every listener that tunes in; release with the returned function.
+   * Call it from the click handler: the audio tap is created before the first await, because an
+   * AudioContext created later starts suspended in WebKit and taps nothing.
+   */
+  acquireBroadcast(stream: MediaStream): Promise<() => void> {
     if (!this.broadcast) {
-      await invoke('libp2p_radio_start');
-      const stopTap = tapPcm(stream, (pcm) => invoke('libp2p_radio_push', pcm));
-      this.broadcast = { users: 0, stopTap };
+      const ready = this.start().then(() => invoke('libp2p_radio_start'));
+      // PCM taken before the node is ready waits for it, in order.
+      const stopTap = tapPcm(stream, (pcm) => ready.then(() => invoke('libp2p_radio_push', pcm)));
+      this.broadcast = { users: 0, stopTap, ready };
     }
-    this.broadcast.users++;
-    return () => {
-      if (!this.broadcast || --this.broadcast.users > 0) return;
-      this.broadcast.stopTap();
+    const broadcast = this.broadcast;
+    broadcast.users++;
+    const release = () => {
+      if (this.broadcast !== broadcast || --broadcast.users > 0) return;
+      broadcast.stopTap();
       this.broadcast = null;
       void invoke('libp2p_radio_stop').catch((e) => console.error('[libp2p] stopping the broadcast failed:', e));
     };
+    return broadcast.ready.then(
+      () => release,
+      (err) => {
+        release();
+        throw err;
+      }
+    );
   }
 
-  /** Tunes in to a broadcaster; resolves to the playing audio. */
+  /**
+   * Tunes in to a broadcaster; resolves to the playing audio. Call it from the click handler: the
+   * playback AudioContext is created before the first await (see acquireBroadcast).
+   */
   async listenRadio(peer: string, addrs: string[]): Promise<{ session: Libp2pRadioSession; stream: MediaStream }> {
-    await this.start();
     this.stopPlayer();
     const { ctx, pcm, stream } = startPcmPlayback();
     const session = new Libp2pRadioSession(() => {
       this.stopPlayer();
       void invoke('libp2p_radio_leave');
     });
-    this.player = { ctx, push: (frame) => pcm.push(frame), session };
+    this.player = { ctx, push: (frame) => pcm.push(frame), session, frames: 0 };
     try {
+      await this.start();
       await invoke('libp2p_radio_listen', { peer, addrs });
     } catch (err) {
       this.stopPlayer();
@@ -206,7 +226,9 @@ class Libp2pLink {
     const view = new DataView(buf);
     const channel = view.getUint16(0);
     if (channel === AUDIO_FRAME_CHANNEL) {
-      this.player?.push(new Int16Array(buf.slice(3)));
+      if (!this.player) return;
+      if (this.player.frames++ === 0) console.info(`[libp2p] radio: first audio frame, context ${this.player.ctx.state}`);
+      this.player.push(new Int16Array(buf.slice(3)));
       return;
     }
     const payload = buf.slice(3);

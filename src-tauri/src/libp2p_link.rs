@@ -144,7 +144,12 @@ struct Broadcast {
     encoder: opus::Encoder,
     pcm: Vec<i16>,
     listeners: Vec<mpsc::Sender<Vec<u8>>>,
+    /// Frames encoded so far, for the progress log.
+    frames: u64,
 }
+
+/// Progress logs every this many 20 ms frames (5 s).
+const RADIO_LOG_EVERY: u64 = 250;
 
 impl Broadcast {
     fn push(&mut self, samples: impl Iterator<Item = i16>) -> Result<(), String> {
@@ -154,6 +159,10 @@ impl Broadcast {
         while self.pcm.len() >= frame_len {
             let frame: Vec<i16> = self.pcm.drain(..frame_len).collect();
             let len = self.encoder.encode(&frame, &mut packet).map_err(|e| e.to_string())?;
+            self.frames += 1;
+            if self.frames == 1 || self.frames.is_multiple_of(RADIO_LOG_EVERY) {
+                debug!("radio: encoded {} frames, {} listening", self.frames, self.listeners.len());
+            }
             // A full queue means the listener can't keep up: drop this frame for them (live audio).
             self.listeners.retain(|tx| match tx.try_send(packet[..len].to_vec()) {
                 Ok(()) => true,
@@ -504,7 +513,7 @@ pub async fn libp2p_radio_start(state: tauri::State<'_, Libp2pState>) -> Result<
     let shared = state.shared().await?;
     let mut encoder = opus::Encoder::new(OPUS_RATE, opus::Channels::Stereo, opus::Application::Audio).map_err(err)?;
     encoder.set_bitrate(opus::Bitrate::Bits(128_000)).map_err(err)?;
-    *shared.broadcast.lock().expect("broadcast lock") = Some(Broadcast { encoder, pcm: Vec::new(), listeners: Vec::new() });
+    *shared.broadcast.lock().expect("broadcast lock") = Some(Broadcast { encoder, pcm: Vec::new(), listeners: Vec::new(), frames: 0 });
     debug!("radio: broadcasting");
     Ok(())
 }
@@ -547,8 +556,8 @@ pub async fn libp2p_radio_listen(state: tauri::State<'_, Libp2pState>, peer: Str
         let mut packets = 0u64;
         while let Ok(Some(packet)) = reader.recv().await {
             packets += 1;
-            if packets == 1 {
-                debug!("radio: first packet from {peer}");
+            if packets == 1 || packets.is_multiple_of(RADIO_LOG_EVERY) {
+                debug!("radio: received {packets} packets from {peer}");
             }
             match decoder.decode(&packet, &mut pcm, false) {
                 Ok(n) => {
@@ -656,6 +665,7 @@ mod tests {
                 encoder: opus::Encoder::new(OPUS_RATE, opus::Channels::Stereo, opus::Application::Audio).unwrap(),
                 pcm: Vec::new(),
                 listeners: Vec::new(),
+                frames: 0,
             });
             let radio = a.node.open_channel(b.node.peer_id(), RADIO_LABEL).await.unwrap();
             let (mut reader, _writer) = radio.split();
