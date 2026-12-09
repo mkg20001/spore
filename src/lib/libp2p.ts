@@ -9,7 +9,8 @@ import { RtcChannel, RtcNode } from './rtcNode';
 /** Spore's data channels. The opener's first message is the channel's label; after that every
  * message has a leading type byte (1 text, 0 binary), since channels don't tell them apart. */
 const P2P_PROTOCOL = '/spore/p2p/1';
-/** Radio: listeners open it to the broadcaster, who sends one Opus packet per message. */
+/** Radio: listeners open it to the broadcaster and send their invite's ticket; the broadcaster
+ * then sends one Opus packet per message. */
 const RADIO_PROTOCOL = '/spore/radio/1';
 
 export interface Libp2pSettings {
@@ -84,8 +85,12 @@ const decoder = new TextDecoder();
 
 /** A connection-state-shaped handle for radio sessions, so the radio UI treats both backends alike. */
 export class Libp2pRadioSession extends EventTarget {
-  connectionState: RTCPeerConnectionState = 'connected';
-  constructor(private readonly onClose: () => void) {
+  /** The libp2p PeerId on the other end, once a channel is up. */
+  peer: string | null = null;
+  constructor(
+    private readonly onClose: () => void,
+    public connectionState: RTCPeerConnectionState = 'connected'
+  ) {
     super();
   }
   setState(state: RTCPeerConnectionState) {
@@ -102,6 +107,8 @@ export class Libp2pRadioSession extends EventTarget {
 class Libp2pLink {
   private started: Promise<{ node: RtcNode; info: Libp2pInfo }> | null = null;
   private readonly channels = new Map<number, RtcChannel>();
+  /** Radio invites by ticket: each tracks the listener's channel once they tune in. */
+  private readonly invites = new Map<string, { session: Libp2pRadioSession; channel: RtcChannel | null }>();
   /** Called for channels remote peers open. */
   onChannel: ((dc: RTCDataChannel, peer: string, label: string) => void) | null = null;
   private player: { ctx: AudioContext; session: Libp2pRadioSession; channel: RtcChannel | null } | null = null;
@@ -235,19 +242,60 @@ class Libp2pLink {
     );
   }
 
-  /** A listener tuned in to our radio. */
+  /**
+   * A listener's handle for one invite, following their actual channel: connecting until they
+   * tune in with the invite's ticket, disconnected while the connection is lost (or they left),
+   * connected again once it resumes. Closing it drops the listener and `release`s the broadcast.
+   */
+  inviteListener(release: () => void): { session: Libp2pRadioSession; ticket: string } {
+    const ticket = crypto.randomUUID();
+    const invite = {
+      session: new Libp2pRadioSession(() => {
+        invite.channel?.reset();
+        this.invites.delete(ticket);
+        release();
+      }, 'connecting'),
+      channel: null as RtcChannel | null,
+    };
+    this.invites.set(ticket, invite);
+    return { session: invite.session, ticket };
+  }
+
+  /** A listener opened a radio channel: its first message is an invite's ticket. */
   private onListener(channel: RtcChannel) {
     const broadcast = this.broadcast;
     if (!broadcast) {
       console.info(`[libp2p] radio: ${channel.peer} tried to tune in, but we're not broadcasting`);
       return channel.reset();
     }
-    broadcast.listeners.add(channel);
-    console.info(`[libp2p] radio: ${channel.peer} tuned in (${broadcast.listeners.size} listening)`);
-    channel.addEventListener('closed', () => {
-      broadcast.listeners.delete(channel);
-      console.info(`[libp2p] radio: ${channel.peer} left`);
-    });
+    channel.addEventListener(
+      'message',
+      (e) => {
+        const invite = this.invites.get(decoder.decode((e as CustomEvent<Uint8Array>).detail));
+        if (!invite || this.broadcast !== broadcast) {
+          console.info(`[libp2p] radio: ${channel.peer} tuned in without a current invite`);
+          return channel.reset();
+        }
+        const { session } = invite;
+        invite.channel?.reset(); // tuned in again: the new channel replaces the old one
+        invite.channel = channel;
+        session.peer = channel.peer;
+        broadcast.listeners.add(channel);
+        session.setState('connected');
+        console.info(`[libp2p] radio: ${channel.peer} tuned in (${broadcast.listeners.size} listening)`);
+        const current = () => invite.channel === channel;
+        channel.addEventListener('stalled', () => current() && session.setState('disconnected'));
+        channel.addEventListener('resumed', () => current() && session.setState('connected'));
+        channel.addEventListener('closed', () => {
+          broadcast.listeners.delete(channel);
+          console.info(`[libp2p] radio: ${channel.peer} left`);
+          if (!current()) return;
+          invite.channel = null;
+          session.setState('disconnected');
+        });
+      },
+      { once: true }
+    );
   }
 
   /**
@@ -296,7 +344,7 @@ class Libp2pLink {
    * Tunes in to a broadcaster; resolves to the playing audio. Call it from the click handler: the
    * playback AudioContext is created before the first await (see acquireBroadcast).
    */
-  async listenRadio(peer: string, hint?: string): Promise<{ session: Libp2pRadioSession; stream: MediaStream }> {
+  async listenRadio(peer: string, hint: string | undefined, ticket: string): Promise<{ session: Libp2pRadioSession; stream: MediaStream }> {
     this.stopPlayer();
     const { ctx, pcm, stream } = startPcmPlayback();
     const session = new Libp2pRadioSession(() => this.stopPlayer());
@@ -306,6 +354,8 @@ class Libp2pLink {
       const node = await this.node();
       await invoke('radio_decode_reset');
       player.channel = await node.open(peer, RADIO_PROTOCOL, { hint });
+      await player.channel.write(ticket);
+      session.peer = peer;
     } catch (err) {
       this.stopPlayer();
       throw err;
@@ -328,6 +378,8 @@ class Libp2pLink {
       console.info(`[libp2p] radio: ${peer}'s broadcast ended after ${packets} packets`);
       session.setState('disconnected');
     };
+    player.channel.addEventListener('stalled', () => session.setState('disconnected'));
+    player.channel.addEventListener('resumed', () => session.setState('connected'));
     player.channel.addEventListener('eof', ended);
     player.channel.addEventListener('closed', ended);
     return { session, stream };
@@ -347,14 +399,18 @@ const INVITE_PREFIX = 'lp2p:';
 
 export const isLibp2pInvite = (code: string): boolean => code.trim().startsWith(INVITE_PREFIX);
 
-export function encodeLibp2pInvite(peer: string, hint: string): string {
-  return INVITE_PREFIX + btoa(JSON.stringify({ peer, hint }));
+export function encodeLibp2pInvite(peer: string, hint: string, ticket: string): string {
+  return INVITE_PREFIX + btoa(JSON.stringify({ peer, hint, ticket }));
 }
 
-export function decodeLibp2pInvite(code: string): { peer: string; hint?: string } {
-  const parsed = JSON.parse(atob(code.trim().slice(INVITE_PREFIX.length))) as { peer?: unknown; hint?: unknown };
-  if (typeof parsed.peer !== 'string' || (parsed.hint !== undefined && typeof parsed.hint !== 'string')) {
-    throw new Error('That libp2p invite code is malformed');
+export function decodeLibp2pInvite(code: string): { peer: string; hint?: string; ticket: string } {
+  const parsed = JSON.parse(atob(code.trim().slice(INVITE_PREFIX.length))) as { peer?: unknown; hint?: unknown; ticket?: unknown };
+  if (
+    typeof parsed.peer !== 'string' ||
+    typeof parsed.ticket !== 'string' ||
+    (parsed.hint !== undefined && typeof parsed.hint !== 'string')
+  ) {
+    throw new Error('That libp2p invite code is malformed or from an older Spore');
   }
-  return { peer: parsed.peer, hint: parsed.hint as string | undefined };
+  return { peer: parsed.peer, hint: parsed.hint as string | undefined, ticket: parsed.ticket };
 }
