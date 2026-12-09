@@ -133,7 +133,13 @@ export const AudioPlayerBar: FC<AudioPlayerBarProps> = ({
       <audio
         ref={audioRef}
         preload="auto"
-        onError={(e) => console.error('[Spore Audio] HTML5 audio error event:', e)}
+        onError={() => {
+          // The event itself carries nothing useful; the element's MediaError says what failed.
+          const err = audioRef.current?.error;
+          console.error(
+            `[Spore Audio] playback error: code ${err?.code} (${['', 'aborted', 'network', 'decode', 'source not supported'][err?.code ?? 0]}) ${err?.message ?? ''} src=${audioRef.current?.currentSrc}`
+          );
+        }}
         onTimeUpdate={() => {
           if (audioRef.current) {
             setCurrentTime(audioRef.current.currentTime);

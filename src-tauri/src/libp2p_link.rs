@@ -144,8 +144,9 @@ struct Broadcast {
     encoder: opus::Encoder,
     pcm: Vec<i16>,
     listeners: Vec<mpsc::Sender<Vec<u8>>>,
-    /// Frames encoded so far, for the progress log.
+    /// Frames encoded so far, and the loudest sample since the last progress log.
     frames: u64,
+    peak: i16,
 }
 
 /// Progress logs every this many 20 ms frames (5 s).
@@ -160,8 +161,11 @@ impl Broadcast {
             let frame: Vec<i16> = self.pcm.drain(..frame_len).collect();
             let len = self.encoder.encode(&frame, &mut packet).map_err(|e| e.to_string())?;
             self.frames += 1;
+            self.peak = self.peak.max(frame.iter().map(|s| s.saturating_abs()).max().unwrap_or(0));
             if self.frames == 1 || self.frames.is_multiple_of(RADIO_LOG_EVERY) {
-                debug!("radio: encoded {} frames, {} listening", self.frames, self.listeners.len());
+                // A peak of 0 means the webview hands us silence (e.g. a tainted or suspended source).
+                debug!("radio: encoded {} frames, {} listening, peak level {}", self.frames, self.listeners.len(), self.peak);
+                self.peak = 0;
             }
             // A full queue means the listener can't keep up: drop this frame for them (live audio).
             self.listeners.retain(|tx| match tx.try_send(packet[..len].to_vec()) {
@@ -513,7 +517,7 @@ pub async fn libp2p_radio_start(state: tauri::State<'_, Libp2pState>) -> Result<
     let shared = state.shared().await?;
     let mut encoder = opus::Encoder::new(OPUS_RATE, opus::Channels::Stereo, opus::Application::Audio).map_err(err)?;
     encoder.set_bitrate(opus::Bitrate::Bits(128_000)).map_err(err)?;
-    *shared.broadcast.lock().expect("broadcast lock") = Some(Broadcast { encoder, pcm: Vec::new(), listeners: Vec::new(), frames: 0 });
+    *shared.broadcast.lock().expect("broadcast lock") = Some(Broadcast { encoder, pcm: Vec::new(), listeners: Vec::new(), frames: 0, peak: 0 });
     debug!("radio: broadcasting");
     Ok(())
 }
@@ -666,6 +670,7 @@ mod tests {
                 pcm: Vec::new(),
                 listeners: Vec::new(),
                 frames: 0,
+                peak: 0,
             });
             let radio = a.node.open_channel(b.node.peer_id(), RADIO_LABEL).await.unwrap();
             let (mut reader, _writer) = radio.split();
