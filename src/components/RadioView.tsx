@@ -22,6 +22,7 @@ import {
   Link2,
 } from 'lucide-react';
 import { Track } from '../types';
+import { lobby } from '../lib/freenetLobby';
 import { createRadioOffer, completeRadioOffer, joinRadioOffer, inviteNeedsAnswer } from '../lib/webrtcSignal';
 import {
   FreenetRadioBroadcaster,
@@ -49,6 +50,8 @@ interface RadioViewProps {
   onSetQueueIndex: Dispatch<SetStateAction<number>>;
   sourceMode: BroadcastSourceMode;
   onSourceModeChange: (mode: BroadcastSourceMode) => void;
+  /** A `spore:radio:` link picked in the lobby; prefills the Listen box. */
+  listenLink?: string;
 }
 
 type BroadcastSourceMode = 'playlist' | 'mic' | 'system' | 'url';
@@ -73,6 +76,7 @@ export const RadioView: FC<RadioViewProps> = ({
   onSetQueueIndex,
   sourceMode,
   onSourceModeChange,
+  listenLink,
 }) => {
   // Station configuration
   const [stationName, setStationName] = useState('Spore Sovereign FM');
@@ -99,6 +103,7 @@ export const RadioView: FC<RadioViewProps> = ({
   const [lastHeartbeatSecsAgo, setLastHeartbeatSecsAgo] = useState(0);
   const [ringSlot, setRingSlot] = useState(0);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [listInLobby, setListInLobby] = useState(false);
   const [isEditingSettings, setIsEditingSettings] = useState(false);
 
   // --- Freenet P2P Broadcast (1-click automatic signaling) ---
@@ -110,6 +115,9 @@ export const RadioView: FC<RadioViewProps> = ({
   // --- Freenet P2P Listener (paste link & listen) ---
   const listenerRef = useRef<FreenetRadioListener | null>(null);
   const [listenLinkInput, setListenLinkInput] = useState('');
+  useEffect(() => {
+    if (listenLink) setListenLinkInput(listenLink);
+  }, [listenLink]);
   const [isListening, setIsListening] = useState(false);
   const [listenStatus, setListenStatus] = useState<string | null>(null);
   const [listenError, setListenError] = useState<string | null>(null);
@@ -469,6 +477,20 @@ export const RadioView: FC<RadioViewProps> = ({
     const heartbeat = setInterval(publish, 30_000);
     return () => clearInterval(heartbeat);
   }, [isBroadcasting, currentBroadcastTrack, currentPlayingTrack, sourceMode, externalUrl, stationName, genre, djName]);
+
+  // Public listing in #lobby, opt-in; same 30s heartbeat, unlisted (empty link) when stopped or unticked.
+  useEffect(() => {
+    if (!isBroadcasting || !listInLobby) return;
+    const station = { station_name: stationName, dj_name: djName, genre };
+    const publish = (link: string) =>
+      void lobby.publishStation({ ...station, link }).catch((e) => console.warn('[Spore Lobby]', e));
+    publish(radioPermalink);
+    const heartbeat = setInterval(() => publish(radioPermalink), 30_000);
+    return () => {
+      clearInterval(heartbeat);
+      publish('');
+    };
+  }, [isBroadcasting, listInLobby, radioPermalink, stationName, genre, djName]);
 
   // Cleanup listener on unmount
   useEffect(() => {
@@ -949,6 +971,15 @@ export const RadioView: FC<RadioViewProps> = ({
                     </>
                   )}
                 </button>
+                <label className="flex items-center gap-1.5 px-2 text-xs font-mono text-neutral-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={listInLobby}
+                    onChange={(e) => setListInLobby(e.target.checked)}
+                    className="accent-rose-500"
+                  />
+                  List in #lobby
+                </label>
                 {!isBroadcasting && (
                   <button
                     onClick={handleRegenerateRoom}

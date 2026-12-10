@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { Search, ArrowDownUp, HardDrive, Radio, Shield, Settings } from 'lucide-react';
+import { Search, ArrowDownUp, HardDrive, Radio, Shield, Settings, MessageSquare } from 'lucide-react';
 import { SettingsView } from './components/SettingsView';
 import { invoke } from '@tauri-apps/api/core';
 import { Track, SearchResult, TransferItem, isAudioTrack } from './types';
@@ -7,6 +7,7 @@ import { SearchView } from './components/SearchView';
 import { TransfersView } from './components/TransfersView';
 import { MySharesView } from './components/MySharesView';
 import { RadioView } from './components/RadioView';
+import { ChatView } from './components/ChatView';
 import { AudioPlayerBar } from './components/AudioPlayerBar';
 import { BrowseSharesModal } from './components/BrowseSharesModal';
 import {
@@ -24,7 +25,8 @@ import {
 const LEGACY_SHARES_KEY = 'spore_shares_v1';
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<'search' | 'transfers' | 'shares' | 'radio' | 'settings'>('shares');
+  const [activeTab, setActiveTab] = useState<'search' | 'transfers' | 'shares' | 'radio' | 'chat' | 'settings'>('shares');
+  const [lobbyListenLink, setLobbyListenLink] = useState<string>();
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
@@ -463,6 +465,18 @@ export function App() {
           </button>
 
           <button
+            onClick={() => setActiveTab('chat')}
+            className={`px-3.5 py-1.5 rounded flex items-center gap-2 transition-colors cursor-pointer ${
+              activeTab === 'chat'
+                ? 'bg-neutral-800 text-emerald-400 border border-neutral-700 font-semibold'
+                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800/60'
+            }`}
+          >
+            <MessageSquare className="w-3.5 h-3.5" />
+            Chat
+          </button>
+
+          <button
             onClick={() => setActiveTab('settings')}
             title="Settings"
             aria-label="Settings"
@@ -502,6 +516,16 @@ export function App() {
       {/* Main Tab Viewport */}
       <main className="flex-1 overflow-y-auto relative flex flex-col">
         {activeTab === 'settings' && <SettingsView />}
+
+        {activeTab === 'chat' && (
+          <ChatView
+            myPeerId={myPeerId}
+            onListen={(link) => {
+              setLobbyListenLink(link);
+              setActiveTab('radio');
+            }}
+          />
+        )}
 
         {activeTab === 'search' && (
           <SearchView
@@ -572,6 +596,7 @@ export function App() {
             onSetQueueIndex={setRadioQueueIndex}
             sourceMode={radioSourceMode}
             onSourceModeChange={setRadioSourceMode}
+            listenLink={lobbyListenLink}
           />
         </div>
       </main>
