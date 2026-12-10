@@ -453,17 +453,21 @@ export const RadioView: FC<RadioViewProps> = ({
   // Push track / station metadata updates to Freenet while live
   useEffect(() => {
     if (!isBroadcasting || !broadcasterRef.current) return;
-    const nowPlaying = getNowPlayingLabel();
-    void broadcasterRef.current
-      .updateStation({
-        station_name: stationName,
-        genre,
-        dj_name: djName,
-        now_playing: nowPlaying,
-        live: true,
-        ts: Date.now(),
-      })
-      .catch(() => {});
+    const publish = () =>
+      void broadcasterRef.current
+        ?.updateStation({
+          station_name: stationName,
+          genre,
+          dj_name: djName,
+          now_playing: getNowPlayingLabel(),
+          live: true,
+          ts: Date.now(),
+        })
+        .catch(() => {});
+    publish();
+    // Heartbeat: readers treat a station with an old ts as offline, so a crash doesn't leave it "live".
+    const heartbeat = setInterval(publish, 30_000);
+    return () => clearInterval(heartbeat);
   }, [isBroadcasting, currentBroadcastTrack, currentPlayingTrack, sourceMode, externalUrl, stationName, genre, djName]);
 
   // Cleanup listener on unmount
