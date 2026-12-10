@@ -60,8 +60,6 @@ export interface Libp2pInfo {
   warnings: string[];
 }
 
-export type ConnectionKind = { type: 'direct' } | { type: 'relayed'; relay: string } | { type: 'tor' };
-
 /** Whether libp2p-rtc's nightly has an rtc-node build we don't have (sha256 digests). */
 export interface RuntimeUpdate {
   installed: string | null;
@@ -72,15 +70,6 @@ export interface RuntimeUpdate {
 }
 
 /** rtc-node's `status`: what the network view draws. */
-export interface Libp2pStatus {
-  peer_id: string;
-  connections: { peer: string; addr: string; kind: ConnectionKind; rtt_ms: number | null }[];
-  /** Relays we hold a reservation on. */
-  reservations: string[];
-  /** Channel bytes per peer since the node started. */
-  traffic: Record<string, { sent: number; received: number }>;
-}
-
 const decoder = new TextDecoder();
 
 /** Per-listener radio packet counts, logged when the listener leaves. */
@@ -197,10 +186,24 @@ class Libp2pLink {
     return this.start();
   }
 
-  /** The node's connections and traffic; null if it isn't running. */
-  async status(): Promise<Libp2pStatus | null> {
+  /** The node's connection graph as SVG, rendered by rtc-node; null if it isn't running. */
+  async graphSvg(): Promise<string | null> {
     if (!this.started) return null;
-    return (await this.node()).status<Libp2pStatus>();
+    await this.node();
+    return invoke<string>('rtc_node_graph_svg');
+  }
+
+  /** Opens rtc-node's own admin web UI in the system browser. */
+  async openAdmin(): Promise<void> {
+    await this.node();
+    await invoke('rtc_node_open_admin');
+  }
+
+  /** The multiaddrs the node listens on and is reachable at; null if it isn't running. */
+  async addrs(): Promise<string[] | null> {
+    if (!this.started) return null;
+    await this.node();
+    return invoke<string[]>('rtc_node_addrs');
   }
 
   /** Opens a channel to `peer` (a libp2p PeerId); `hint` is optional. */

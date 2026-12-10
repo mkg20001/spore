@@ -59,6 +59,8 @@ struct Running {
     /// The flags it was started with (without port and token), to tell whether a restart is due.
     args: Vec<String>,
     url: String,
+    /// Base of its admin API, e.g. `http://127.0.0.1:41234`.
+    admin: String,
 }
 
 #[derive(Default)]
@@ -293,7 +295,7 @@ async fn spawn(bin: &Path, args: &[String]) -> Result<Running, String> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     debug!("rtc-node up on {ws_listen}");
-    Ok(Running { child, args: args.to_vec(), url: format!("ws://{ws_listen}/v1?token={token}") })
+    Ok(Running { child, args: args.to_vec(), url: format!("ws://{ws_listen}/v1?token={token}"), admin: format!("http://{ws_listen}") })
 }
 
 /// Starts the node, or returns the running one if it has the same settings. `origin` is the
@@ -375,6 +377,40 @@ pub async fn rtc_node_update(app: AppHandle, state: tauri::State<'_, RtcNodeStat
         let _ = old.child.kill().await;
     }
     install(&bin_dir(&app)?, name, &bytes, &latest.sha256)
+}
+
+/// GETs `path` from the running node's admin API. It allows loopback requests without an Origin
+/// header, so no admin token is needed. No proxy: a configured one couldn't reach our loopback.
+async fn admin_get(state: &RtcNodeState, path: &str) -> Result<reqwest::Response, String> {
+    let base = state.running.lock().await.as_ref().map(|r| r.admin.clone()).ok_or("rtc-node isn't running")?;
+    let client = reqwest::Client::builder().no_proxy().build().map_err(err)?;
+    client.get(format!("{base}{path}")).send().await.map_err(err)?.error_for_status().map_err(err)
+}
+
+/// The node's connection graph, rendered by the node as SVG.
+#[tauri::command]
+pub async fn rtc_node_graph_svg(state: tauri::State<'_, RtcNodeState>) -> Result<String, String> {
+    admin_get(&state, "/admin/graph.svg").await?.text().await.map_err(err)
+}
+
+/// Opens the node's own admin web UI in the system browser. A page from the node's host passes
+/// its origin check, and loopback needs no admin token.
+#[tauri::command]
+pub async fn rtc_node_open_admin(app: AppHandle, state: tauri::State<'_, RtcNodeState>) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let base = state.running.lock().await.as_ref().map(|r| r.admin.clone()).ok_or("rtc-node isn't running")?;
+    app.opener().open_url(format!("{base}/"), None::<&str>).map_err(err)
+}
+
+#[derive(Deserialize)]
+struct AdminInfo {
+    addrs: Vec<String>,
+}
+
+/// The multiaddrs the node listens on and is reachable at.
+#[tauri::command]
+pub async fn rtc_node_addrs(state: tauri::State<'_, RtcNodeState>) -> Result<Vec<String>, String> {
+    Ok(admin_get(&state, "/admin").await?.json::<AdminInfo>().await.map_err(err)?.addrs)
 }
 
 /// Our radio broadcast's Opus encoder, fed PCM from the webview.
