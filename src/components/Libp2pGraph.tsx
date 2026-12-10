@@ -3,6 +3,16 @@ import { libp2p } from '../lib/libp2p';
 
 const REFRESH_MS = 2000;
 
+const ADDR_KINDS = {
+  relay: 'text-amber-300',
+  tor: 'text-violet-300',
+  direct: 'text-emerald-300',
+} as const;
+
+/** Relayed addrs go through /p2p-circuit (even over an onion relay); onion addrs are tor; the rest are direct. */
+export const addrKind = (a: string): keyof typeof ADDR_KINDS =>
+  a.includes('/p2p-circuit') ? 'relay' : /\/onion3?\//.test(a) ? 'tor' : 'direct';
+
 /** Live view of the libp2p node: its connection graph (rendered by rtc-node) and its multiaddrs. */
 export const Libp2pGraph: FC = () => {
   const [svg, setSvg] = useState<string | null>(null);
@@ -38,10 +48,15 @@ export const Libp2pGraph: FC = () => {
       <div className="space-y-1">
         <span className="text-[11px] uppercase tracking-wider text-neutral-400 font-semibold">Multiaddrs</span>
         {addrs?.length ? (
-          <ul className="text-[11px] text-neutral-300 break-all font-mono space-y-0.5">
-            {addrs.map((a) => (
-              <li key={a}>{a}</li>
-            ))}
+          <ul className="text-[11px] break-all font-mono space-y-0.5">
+            {addrs.map((a) => {
+              const kind = addrKind(a);
+              return (
+                <li key={a} className={ADDR_KINDS[kind]}>
+                  <span className="opacity-60">[{kind}]</span> {a}
+                </li>
+              );
+            })}
           </ul>
         ) : (
           <p className="text-[11px] text-neutral-500">No addresses yet.</p>
