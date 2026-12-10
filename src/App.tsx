@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { Search, ArrowDownUp, HardDrive, Radio, Shield, Settings, MessageSquare } from 'lucide-react';
 import { SettingsView } from './components/SettingsView';
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrent, onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import { Track, SearchResult, TransferItem, isAudioTrack } from './types';
 import { SearchView } from './components/SearchView';
 import { TransfersView } from './components/TransfersView';
@@ -28,6 +29,19 @@ export function App() {
   const [activeTab, setActiveTab] = useState<'search' | 'transfers' | 'shares' | 'radio' | 'chat' | 'settings'>('shares');
   const [lobbyListenLink, setLobbyListenLink] = useState<string>();
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
+
+  // spore:radio: links opened from outside (Radica's "Tune In on Spore", a browser): the launch URL, then later ones.
+  useEffect(() => {
+    const open = (urls: string[] | null) => {
+      const link = urls?.find((u) => /^spore:/i.test(u));
+      if (!link) return;
+      setLobbyListenLink(link);
+      setActiveTab('radio');
+    };
+    getCurrent().then(open).catch(() => {});
+    const unlisten = onOpenUrl(open).catch(() => undefined);
+    return () => void unlisten.then((stop) => stop?.());
+  }, []);
   const [isPlaying, setIsPlaying] = useState(false);
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
   const [shares, setShares] = useState<Track[]>([]);

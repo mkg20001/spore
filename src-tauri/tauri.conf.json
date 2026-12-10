@@ -27,6 +27,13 @@
       }
     }
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["spore"]
+      }
+    }
+  },
   "bundle": {
     "active": true,
     "targets": "all",

@@ -53,6 +53,7 @@ Traditional P2P clients either rely on centralized indexing servers (like origin
 - **Zero-Copy-Paste Listener Flow**: Friends paste the `spore:radio:<roomId>` link into **Listen to a Friend's Radio** and click **Listen** — WebRTC SDP offer/answer negotiation happens automatically over Freenet, then audio streams peer-to-peer.
 - **Live Station & Track Updates**: Station metadata (`station_name`, `genre`, `dj_name`, `now_playing`, `live`) updates on Freenet as tracks change, and marks the room offline on stop.
 - **Radica Live Cards**: Compatible with `spore:radio:<roomId>` links in Radica.
+- **Open links in Spore**: Spore registers the `spore:` link type, so clicking **Tune In on Spore** in Radica (or any `spore:radio:<roomId>` link) opens Spore on the Radio tab with the link filled in. A running Spore gets the link instead of a second copy starting.
 - **Manual WebRTC Fallback**: Optional collapsed fallback for LAN/direct SDP exchange without a Freenet node.
 
 ### 6. 🎵 Integrated Hi-Fi Audio Player
