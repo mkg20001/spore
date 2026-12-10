@@ -217,7 +217,8 @@ async fn ensure_binary(dir: &Path, warnings: &mut Vec<String>) -> Result<PathBuf
 }
 
 fn node_args(settings: &Libp2pSettings, state_dir: &Path, origin: &str) -> Vec<String> {
-    let mut args = vec!["--state-dir".into(), state_dir.display().to_string(), "--allow-origin".into(), origin.into()];
+    // Spore downloads and updates the binary itself; the node must not swap it out underneath us.
+    let mut args = vec!["--state-dir".into(), state_dir.display().to_string(), "--allow-origin".into(), origin.into(), "--auto-update".into(), "false".into()];
     if settings.onion_only {
         args.push("--onion-only".into());
     } else {
@@ -467,9 +468,9 @@ mod tests {
         let args = node_args(&settings(false), dir, "tauri://localhost");
         assert_eq!(
             args,
-            ["--state-dir", "state", "--allow-origin", "tauri://localhost", "--bootstrap", "/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooWa", "--is-relay", "--tor"]
+            ["--state-dir", "state", "--allow-origin", "tauri://localhost", "--auto-update", "false", "--bootstrap", "/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooWa", "--is-relay", "--tor"]
         );
         // Onion-only ignores the clearnet options.
-        assert_eq!(node_args(&settings(true), dir, "o")[4..], ["--onion-only"]);
+        assert_eq!(node_args(&settings(true), dir, "o")[6..], ["--onion-only"]);
     }
 }
