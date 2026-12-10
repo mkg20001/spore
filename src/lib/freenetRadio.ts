@@ -53,7 +53,7 @@ const toU8 = (s: Uint8Array | number[]): Uint8Array => (s instanceof Uint8Array 
 const REQUEST_TIMEOUT_MS = 25_000;
 const FREENET_WS_URL = "ws://127.0.0.1:7509/v1/contract/command";
 
-function withTimeout<T>(p: Promise<T>, label = "Freenet request"): Promise<T> {
+export function withTimeout<T>(p: Promise<T>, label = "Freenet request"): Promise<T> {
   return Promise.race([
     p,
     new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`${label} timed out`)), REQUEST_TIMEOUT_MS)),
@@ -123,7 +123,7 @@ export function regenerateLocalRoomId(): string {
   return fresh;
 }
 
-type UpdateNotificationLike = {
+export type UpdateNotificationLike = {
   key: ContractKey;
   update?: { updateDataType?: number; updateData?: { state?: number[]; delta?: number[] } | null };
 };
@@ -139,7 +139,7 @@ function parseNotificationState(n: UpdateNotificationLike): RadioRoomState | nul
   }
 }
 
-async function openFreenetSocket(
+export async function openFreenetSocket(
   onNotify: (n: UpdateNotificationLike) => void,
   onDrop?: (err: Error) => void
 ): Promise<FreenetWsApi> {
@@ -178,7 +178,7 @@ async function openFreenetSocket(
   );
 }
 
-function closeApi(api: FreenetWsApi | null) {
+export function closeApi(api: FreenetWsApi | null) {
   if (!api) return;
   try {
     (api as unknown as { ws?: WebSocket }).ws?.close();

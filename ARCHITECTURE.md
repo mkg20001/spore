@@ -154,6 +154,11 @@ Spore separates **Catalog Discovery** from **Data Transfer** to maintain high sp
 - **Broadcaster (`FreenetRadioBroadcaster` in `src/lib/freenetRadio.ts`)**: Publishes/subscribes to the room contract over `ws://127.0.0.1:7509/v1/contract/command`, automatically creates WebRTC offers (`createRadioOffer`) for joining listeners, and completes handshakes when answers arrive.
 - **Listener (`FreenetRadioListener` in `src/lib/freenetRadio.ts`)**: Joins by `spore:radio:<roomId>`, posts a `SignalEntry`, automatically answers the broadcaster's offer (`joinRadioOffer`), and plays the incoming peer-to-peer `MediaStream` in `<audio>`.
 
+### 4.4 Lobby (`lobby-contract` + `ChatView`)
+- **Contract (`lobby-contract/src/lib.rs` -> `src/wasm/lobby_contract.wasm`)**: One global instance keyed by `spore-lobby-v1`. Holds immutable `ChatMessage`s (newest 200 kept, text <= 500 bytes) and one `PublicStation` per peer (newest `ts` wins; empty `link` = off air). Separate from the directory contract so changing it never re-keys the directory.
+- **Client (`lobby` in `src/lib/freenetLobby.ts`)**: Shared singleton; subscribes on first use, polls every 10s, reconnects on drop. The Chat tab shows messages and live stations (`ts` < 2 min); RadioView's "List in #lobby" re-publishes the `spore:radio:` link every 30s while broadcasting.
+- **No authentication**: anyone can post under any nick; treat it like an open IRC channel.
+
 ---
 
 ## 5. Security Model
