@@ -13,6 +13,8 @@ interface SearchViewProps {
   onSyncNetwork: () => Promise<void>;
   isSyncingNetwork: boolean;
   networkPeersCount: number;
+  /** Usernames of peers seen online at the last sync. */
+  onlineUsers: string[];
   networkTracksCount: number;
   onPlayTrack: (track: Track) => void;
   onDownloadTrack: (result: SearchResult) => void;
@@ -28,6 +30,7 @@ export const SearchView: FC<SearchViewProps> = ({
   onSyncNetwork,
   isSyncingNetwork,
   networkPeersCount,
+  onlineUsers,
   networkTracksCount,
   onPlayTrack,
   onDownloadTrack,
@@ -137,6 +140,23 @@ export const SearchView: FC<SearchViewProps> = ({
           </div>
         </div>
       </div>
+
+      {onlineUsers.length > 0 && (
+        <div className="px-3 py-1.5 bg-neutral-900/40 border-b border-neutral-800 flex items-center gap-1.5 flex-wrap text-[11px]">
+          <span className="text-neutral-400">Online:</span>
+          {onlineUsers.map((u) => (
+            <button
+              key={u}
+              onClick={() => onBrowseUser(u)}
+              title={`Browse ${u}'s shares`}
+              className="px-2 py-0.5 rounded bg-neutral-800/80 text-emerald-400 hover:bg-neutral-700 flex items-center gap-1 cursor-pointer"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              {u}
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* Results Table */}
       <div ref={scrollRef} className="flex-1 overflow-auto">

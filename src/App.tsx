@@ -522,6 +522,7 @@ export function App() {
             onSyncNetwork={handleSyncNetwork}
             isSyncingNetwork={isSyncingNetwork}
             networkPeersCount={networkPeers.filter((p) => p.peer_id !== myPeerId).length}
+            onlineUsers={networkPeers.filter((p) => p.peer_id !== myPeerId).map((p) => p.username)}
             networkTracksCount={networkResults.length}
             onPlayTrack={handlePlayTrack}
             onDownloadTrack={handleDownloadTrack}
