@@ -146,6 +146,11 @@ const Libp2pSection: FC = () => {
         Save and restart
       </button>
       <RuntimeUpdateControls onUpdated={setInfo} />
+      <div>
+        <button className={buttonClass} onClick={() => libp2p.openAdmin().catch((err) => setError(String(err)))}>
+          Open rtc-node interface in browser
+        </button>
+      </div>
       {info && (
         <div className="space-y-1">
           <span className="text-[11px] uppercase tracking-wider text-neutral-400 font-semibold">Connections</span>
