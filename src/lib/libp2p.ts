@@ -18,9 +18,10 @@ export interface Libp2pSettings {
   relays: string[];
   /** Relay (metered) for other peers when we're publicly reachable. */
   relayForOthers: boolean;
-  /** Host an onion service and use Tor as the last resort. */
+  /** Reach peers over Tor as the last resort, and be reachable at our onion address. */
   torFallback: boolean;
-  /** Tor only: peers and the directory never learn our IP. */
+  /** An identity of our own that only uses Tor (a new peer id each start): peers and the
+   * directory never learn our IP. */
   onionOnly: boolean;
 }
 
@@ -145,7 +146,8 @@ class Libp2pLink {
       origin: window.location.origin,
     });
     for (const warning of warnings) console.warn('[libp2p]', warning);
-    const node = await RtcNode.connect(url);
+    const { torFallback, onionOnly } = getLibp2pSettings();
+    const node = await RtcNode.connect(url, { tor: torFallback, onionOnly });
     node.addEventListener('close', () => {
       console.warn('[libp2p] connection to rtc-node closed');
       this.started = null; // the next start() reconnects (or restarts the node)
