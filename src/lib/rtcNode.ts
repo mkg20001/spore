@@ -29,9 +29,11 @@ export interface Identity {
   tor?: boolean;
   /** Instead, an identity of this session's that only uses Tor: peers never learn our IP. */
   onionOnly?: boolean;
-  /** The node's `--token`. Spore starts its own node with one, so it never needs to ask for
-   * permission (protocol v3); without it the node would answer with a challenge. */
+  /** The node's `--token` (Spore's built-in node), or a token an earlier approval gave us. */
   token?: string;
+  /** Without a (valid) token, the node asks its user: show them `ui`, the node's approval page.
+   * `connect` resolves once they allowed us. Unset, a challenge is an error. */
+  onPermission?: (ui: string) => void;
 }
 
 type Hello = Record<'regular' | 'onion', { peerId: string; hint: string } | null>;
@@ -45,6 +47,11 @@ export class RtcNode extends EventTarget {
   peerId = '';
   hint = '';
   closed = false;
+  /** A token the node gave us (after approval): keep it for the next `connect`. */
+  token: string | null = null;
+  /** Whether the token we connected with was refused (unknown, revoked): forget it. */
+  tokenRejected = false;
+  private granted: { resolve: (msg: any) => void; reject: (err: Error) => void } | null = null;
 
   /** Connects and says hello, authorized by `identity.token`. */
   static async connect(url: string, identity: Identity = {}): Promise<RtcNode> {
@@ -53,7 +60,7 @@ export class RtcNode extends EventTarget {
     return node;
   }
 
-  private open_(url: string, { tor = true, onionOnly = false, token }: Identity): Promise<void> {
+  private open_(url: string, { tor = true, onionOnly = false, token, onPermission }: Identity): Promise<void> {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(url, 'libp2p-rtc.v3');
       ws.binaryType = 'arraybuffer';
@@ -63,16 +70,24 @@ export class RtcNode extends EventTarget {
         opened = true;
         try {
           const asked = onionOnly ? { regular: false, onionOnly: true } : { regular: { tor } };
-          const hello = await this.request<Hello & { challenge?: unknown; rejected?: string }>('hello', {
+          let hello = await this.request<Hello & { challenge?: { ui: string }; rejected?: string; token?: string }>('hello', {
             version: 3,
             ...asked,
             app: 'Spore',
-            // What Spore would ask for if it had to (its token allows everything anyway).
+            // What Spore asks a local node's user for (its built-in node's token allows everything).
             scopes: { protocols: ['/spore/'], status: true },
             auth: token ? { token } : null,
           });
           if (hello.challenge) {
-            throw new Error(`rtc-node didn't accept Spore's token${hello.rejected ? ` (${hello.rejected})` : ''}`);
+            this.tokenRejected = !!hello.rejected;
+            if (!onPermission) throw new Error(`rtc-node didn't accept Spore's token${hello.rejected ? ` (${hello.rejected})` : ''}`);
+            const granted = new Promise<any>((ok, fail) => (this.granted = { resolve: ok, reject: fail }));
+            onPermission(hello.challenge.ui);
+            const answer = await granted;
+            this.token = answer.token;
+            hello = answer.hello;
+          } else if (hello.token) {
+            this.token = hello.token;
           }
           const ours = onionOnly ? hello.onion : hello.regular;
           if (!ours) throw new Error('rtc-node gave this session no identity');
@@ -132,6 +147,11 @@ export class RtcNode extends EventTarget {
     return this.request<T>('status');
   }
 
+  /** The node's connection graph, as an SVG document. */
+  async graph(): Promise<string> {
+    return (await this.request<{ svg: string }>('graph')).svg;
+  }
+
   private channel(id: number, peer: string, protocol: string): RtcChannel {
     const channel = new RtcChannel(this.ws, (op, params) => this.request(op, params), id, peer, protocol);
     this.channels.set(id, channel);
@@ -152,6 +172,11 @@ export class RtcNode extends EventTarget {
     }
     const channel = this.channels.get(msg.ch);
     switch (msg.ev) {
+      case 'auth':
+        if (msg.granted) this.granted?.resolve(msg);
+        else this.granted?.reject(new RtcError({ code: 'denied', message: 'Spore was not allowed on this rtc-node' }));
+        this.granted = null;
+        break;
       case 'incoming': {
         const created = this.channel(msg.ch, msg.peer, msg.protocol);
         const handler = this.handlers.get(msg.protocol);

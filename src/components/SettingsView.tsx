@@ -1,7 +1,7 @@
 import { FC, useEffect, useState } from 'react';
 import { Settings } from 'lucide-react';
 import { getRtcBackend, setRtcBackend, webviewHasWebRtc, RtcBackend } from '../lib/rtc';
-import { getLibp2pSettings, libp2p, Libp2pInfo, Libp2pSettings, RuntimeUpdate, setLibp2pSettings } from '../lib/libp2p';
+import { DEFAULT_LOCAL_NODE, getLibp2pSettings, libp2p, Libp2pInfo, Libp2pSettings, RuntimeUpdate, setLibp2pSettings } from '../lib/libp2p';
 import { Libp2pGraph } from './Libp2pGraph';
 
 const inputClass =
@@ -109,30 +109,66 @@ const Libp2pSection: FC = () => {
     </label>
   );
 
+  const builtin = settings.node === 'builtin';
+  const choice = (node: Libp2pSettings['node'], label: string, hint: string) => (
+    <label className="flex items-start gap-2">
+      <input
+        type="radio"
+        name="libp2p-node"
+        className="mt-0.5"
+        checked={settings.node === node}
+        onChange={() => setSettings({ ...settings, node })}
+      />
+      <span>
+        {label}
+        <span className="block text-[11px] text-neutral-500 font-sans">{hint}</span>
+      </span>
+    </label>
+  );
+
   return (
     <section className="max-w-xl bg-neutral-900/60 border border-neutral-800 rounded-md p-4 space-y-3 mt-4">
       <h3 className="text-[11px] uppercase tracking-wider text-neutral-400 font-semibold">libp2p</h3>
-      <label className="block space-y-1">
-        <span>Relays (one multiaddr per line, ending in /p2p/&lt;id&gt;)</span>
-        <textarea
-          value={relaysText}
-          onChange={(e) => setRelaysText(e.target.value)}
-          rows={3}
-          disabled={settings.onionOnly}
-          placeholder="/dns4/relay.example.org/udp/4001/quic-v1/p2p/12D3KooW…"
-          className={`${inputClass} w-full text-[11px] resize-y`}
-        />
-        <span className="block text-[11px] text-neutral-500 font-sans">
-          The node starts from these and reserves slots on relays so peers can reach us behind a NAT. The
-          default is free-network's public relay.
-        </span>
-      </label>
-      {toggle(
-        'relayForOthers',
-        'Relay for other peers',
-        'When this machine is publicly reachable, carry traffic for peers that can’t connect directly. Metered: peers repay with relaying or proof-of-work.',
-        settings.onionOnly
+      <fieldset className="space-y-2">
+        {choice('builtin', 'Use built-in node', 'Spore runs its own rtc-node, keeps it up to date, and stops it when it exits.')}
+        {choice(
+          'local',
+          'Use local rtc-node',
+          'Connect to an rtc-node you run on this machine, shared with other apps. The first time, it asks you in your browser to allow Spore.'
+        )}
+        {!builtin && (
+          <input
+            value={settings.localNodeUrl}
+            onChange={(e) => setSettings({ ...settings, localNodeUrl: e.target.value.trim() })}
+            placeholder={DEFAULT_LOCAL_NODE}
+            className={`${inputClass} w-full text-[11px]`}
+          />
+        )}
+      </fieldset>
+      {builtin && (
+        <label className="block space-y-1">
+          <span>Relays (one multiaddr per line, ending in /p2p/&lt;id&gt;)</span>
+          <textarea
+            value={relaysText}
+            onChange={(e) => setRelaysText(e.target.value)}
+            rows={3}
+            disabled={settings.onionOnly}
+            placeholder="/dns4/relay.example.org/udp/4001/quic-v1/p2p/12D3KooW…"
+            className={`${inputClass} w-full text-[11px] resize-y`}
+          />
+          <span className="block text-[11px] text-neutral-500 font-sans">
+            The node starts from these and reserves slots on relays so peers can reach us behind a NAT. The
+            default is free-network's public relay.
+          </span>
+        </label>
       )}
+      {builtin &&
+        toggle(
+          'relayForOthers',
+          'Relay for other peers',
+          'When this machine is publicly reachable, carry traffic for peers that can’t connect directly. Metered: peers repay with relaying or proof-of-work.',
+          settings.onionOnly
+        )}
       {toggle('torFallback', 'Tor fallback', 'Reach peers over Tor when nothing else works. Slow, but needs no relay.', settings.onionOnly)}
       {toggle(
         'onionOnly',
@@ -145,7 +181,7 @@ const Libp2pSection: FC = () => {
       >
         Save and restart
       </button>
-      <RuntimeUpdateControls onUpdated={setInfo} />
+      {builtin && <RuntimeUpdateControls onUpdated={setInfo} />}
       <div>
         <button className={buttonClass} onClick={() => libp2p.openAdmin().catch((err) => setError(String(err)))}>
           Open rtc-node interface in browser
