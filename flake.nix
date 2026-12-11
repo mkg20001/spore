@@ -67,10 +67,11 @@
         };
 
         # `nix run .#dev` → `cargo tauri dev` (vite + app with hot reload) inside the dev shell env.
+        # Extra args go to `cargo tauri dev`, e.g. `nix run .#dev -- --config '{...}'` for a second instance.
         apps.dev = {
           type = "app";
           program = toString (pkgs.writeShellScript "spore-dev" ''
-            exec ${pkgs.nix}/bin/nix develop "''${SPORE_FLAKE:-.}" --command sh -c '[ -d node_modules ] || npm ci; cargo tauri dev'
+            exec ${pkgs.nix}/bin/nix develop "''${SPORE_FLAKE:-.}" --command sh -c '[ -d node_modules ] || npm ci; exec cargo tauri dev "$@"' spore-dev "$@"
           '');
         };
       });
