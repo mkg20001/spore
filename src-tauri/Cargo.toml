@@ -42,6 +42,10 @@ tauri-plugin-deep-link = "2"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Same crate wry uses; needed to switch on WebRTC, which WebKitGTK ships disabled.
 webkit2gtk = { version = "2.0", features = ["v2_38"] }
+# System-audio capture: WebKitGTK's getDisplayMedia has no audio, so record the default sink's
+# monitor through libpulse (PipeWire serves it via pipewire-pulse).
+libpulse-binding = "2.30"
+libpulse-simple-binding = "2.29"
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }

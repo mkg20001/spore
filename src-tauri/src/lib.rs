@@ -2,6 +2,7 @@ mod contract_pointer;
 mod rtc;
 mod rtc_node;
 mod scanner;
+mod system_audio;
 mod transfers;
 mod ws_proxy;
 
@@ -200,6 +201,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(rtc::RtcState::default())
         .manage(rtc_node::RtcNodeState::default())
+        .manage(system_audio::SystemAudioState::default())
         .setup(|app| {
             // Installers register spore: themselves; this also covers dev builds and AppImages.
             #[cfg(any(windows, target_os = "linux"))]
@@ -253,6 +255,8 @@ pub fn run() {
             rtc_node::radio_encode_stop,
             rtc_node::radio_decode,
             rtc_node::radio_decode_reset,
+            system_audio::system_audio_start,
+            system_audio::system_audio_stop,
             contract_pointer::verify_contract_pointer
         ])
         .build(tauri::generate_context!())
