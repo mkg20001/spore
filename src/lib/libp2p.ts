@@ -141,13 +141,13 @@ class Libp2pLink {
   }
 
   private async launch(): Promise<{ node: RtcNode; info: Libp2pInfo }> {
-    const { url, warnings } = await invoke<{ url: string; warnings: string[] }>('rtc_node_start', {
+    const { url, token, warnings } = await invoke<{ url: string; token: string; warnings: string[] }>('rtc_node_start', {
       settings: getLibp2pSettings(),
       origin: window.location.origin,
     });
     for (const warning of warnings) console.warn('[libp2p]', warning);
     const { torFallback, onionOnly } = getLibp2pSettings();
-    const node = await RtcNode.connect(url, { tor: torFallback, onionOnly });
+    const node = await RtcNode.connect(url, { token, tor: torFallback, onionOnly });
     node.addEventListener('close', () => {
       console.warn('[libp2p] connection to rtc-node closed');
       this.started = null; // the next start() reconnects (or restarts the node)

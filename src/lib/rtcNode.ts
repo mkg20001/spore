@@ -1,8 +1,8 @@
-// A client for rtc-node's WebSocket protocol, version 2 (libp2p-rtc's PROTOCOL.md), ported from
+// A client for rtc-node's WebSocket protocol, version 3 (libp2p-rtc's PROTOCOL.md), ported from
 // libp2p-rtc/examples/call/rtc-node.js. The session uses one identity: the node's own (with or
 // without Tor), or an onion-only one made for it (a new peer id each time).
 //
-//   const node = await RtcNode.connect('ws://127.0.0.1:7700/v2?token=…', { tor: true });
+//   const node = await RtcNode.connect('ws://127.0.0.1:7700/v3', { token, tor: true });
 //   await node.register('/chat/1', (channel) => channel.addEventListener('message', ...));
 //   const channel = await node.open(peerId, '/chat/1', { hint });
 //   await channel.write(bytes);
@@ -29,6 +29,9 @@ export interface Identity {
   tor?: boolean;
   /** Instead, an identity of this session's that only uses Tor: peers never learn our IP. */
   onionOnly?: boolean;
+  /** The node's `--token`. Spore starts its own node with one, so it never needs to ask for
+   * permission (protocol v3); without it the node would answer with a challenge. */
+  token?: string;
 }
 
 type Hello = Record<'regular' | 'onion', { peerId: string; hint: string } | null>;
@@ -43,16 +46,16 @@ export class RtcNode extends EventTarget {
   hint = '';
   closed = false;
 
-  /** Connects and says hello. `url` may carry `?token=…`. */
+  /** Connects and says hello, authorized by `identity.token`. */
   static async connect(url: string, identity: Identity = {}): Promise<RtcNode> {
     const node = new RtcNode();
     await node.open_(url, identity);
     return node;
   }
 
-  private open_(url: string, { tor = true, onionOnly = false }: Identity): Promise<void> {
+  private open_(url: string, { tor = true, onionOnly = false, token }: Identity): Promise<void> {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url, 'libp2p-rtc.v2');
+      const ws = new WebSocket(url, 'libp2p-rtc.v3');
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
       let opened = false;
@@ -60,7 +63,17 @@ export class RtcNode extends EventTarget {
         opened = true;
         try {
           const asked = onionOnly ? { regular: false, onionOnly: true } : { regular: { tor } };
-          const hello = await this.request<Hello>('hello', { version: 2, ...asked });
+          const hello = await this.request<Hello & { challenge?: unknown; rejected?: string }>('hello', {
+            version: 3,
+            ...asked,
+            app: 'Spore',
+            // What Spore would ask for if it had to (its token allows everything anyway).
+            scopes: { protocols: ['/spore/'], status: true },
+            auth: token ? { token } : null,
+          });
+          if (hello.challenge) {
+            throw new Error(`rtc-node didn't accept Spore's token${hello.rejected ? ` (${hello.rejected})` : ''}`);
+          }
           const ours = onionOnly ? hello.onion : hello.regular;
           if (!ours) throw new Error('rtc-node gave this session no identity');
           this.peerId = ours.peerId;

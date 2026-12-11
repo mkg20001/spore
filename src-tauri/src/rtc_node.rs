@@ -42,21 +42,24 @@ pub struct Libp2pSettings {
     relays: Vec<String>,
     relay_for_others: bool,
     /// Spore's own channels use only an onion identity; the node then doesn't relay for others
-    /// either. Tor itself is the session's choice (rtc-node protocol v2), not a node flag.
+    /// either. Tor itself is the session's choice (rtc-node protocol v2 and up), not a node flag.
     onion_only: bool,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeInfo {
-    /// The node's WebSocket, token included.
+    /// The node's WebSocket (protocol v3).
     url: String,
+    /// The node's `--token`: Spore sends it in `hello`, which lets it do everything.
+    token: String,
     /// Non-fatal problems, e.g. no update check while offline.
     warnings: Vec<String>,
 }
 
 struct Running {
     child: Child,
+    token: String,
     /// The flags it was started with (without port and token), to tell whether a restart is due.
     args: Vec<String>,
     url: String,
@@ -289,7 +292,7 @@ async fn spawn(bin: &Path, args: &[String]) -> Result<Running, String> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     debug!("rtc-node up on {ws_listen}");
-    Ok(Running { child, args: args.to_vec(), url: format!("ws://{ws_listen}/v2?token={token}"), admin: format!("http://{ws_listen}") })
+    Ok(Running { child, args: args.to_vec(), url: format!("ws://{ws_listen}/v3"), token, admin: format!("http://{ws_listen}") })
 }
 
 /// Starts the node, or returns the running one if it has the same settings. `origin` is the
@@ -309,7 +312,7 @@ pub async fn rtc_node_start(
         && r.args == args
         && r.child.try_wait().map_err(err)?.is_none()
     {
-        return Ok(NodeInfo { url: r.url.clone(), warnings: vec![] });
+        return Ok(NodeInfo { url: r.url.clone(), token: r.token.clone(), warnings: vec![] });
     }
     if let Some(mut old) = running.take() {
         debug!("restarting rtc-node with new settings");
@@ -318,7 +321,7 @@ pub async fn rtc_node_start(
     let mut warnings = vec![];
     let bin = ensure_binary(&bin_dir(&app)?, &mut warnings).await?;
     let started = spawn(&bin, &args).await?;
-    let info = NodeInfo { url: started.url.clone(), warnings };
+    let info = NodeInfo { url: started.url.clone(), token: started.token.clone(), warnings };
     *running = Some(started);
     Ok(info)
 }
@@ -499,7 +502,7 @@ mod tests {
             args,
             ["--state-dir", "state", "--allow-origin", "tauri://localhost", "--auto-update", "false", "--bootstrap", "/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooWa", "--is-relay"]
         );
-        // Onion-only is the session's (protocol v2); the node just doesn't relay then.
+        // Onion-only is the session's (protocol v2 and up); the node just doesn't relay then.
         assert_eq!(node_args(&settings(true), dir, "o")[6..], ["--bootstrap", "/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooWa"]);
     }
 }
