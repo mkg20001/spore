@@ -185,11 +185,30 @@ pub fn run() {
         .with_writer(std::io::stderr)
         .init();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // A second launch (Radica's "Tune In on Spore" opening a spore:radio: link) hands its URL to the
+    // running window instead of starting a second Spore. Must be the first plugin.
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    }));
+    builder
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .manage(rtc::RtcState::default())
         .manage(rtc_node::RtcNodeState::default())
         .setup(|app| {
+            // Installers register spore: themselves; this also covers dev builds and AppImages.
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                if let Err(e) = app.deep_link().register_all() {
+                    eprintln!("[spore] could not register spore: links: {e}");
+                }
+            }
             #[cfg(target_os = "linux")]
             if let Some(window) = app.get_webview_window("main") {
                 window.with_webview(configure_webkitgtk_media)?;
