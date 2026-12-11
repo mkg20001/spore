@@ -3,6 +3,7 @@
 // signed addresses) speeds that up. Channels look like RTCDataChannels to the rest of the app.
 // Radio is Opus over a channel, en/decoded in Rust.
 import { invoke } from '@tauri-apps/api/core';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { ChannelTransport, RustDataChannel, startPcmPlayback, tapPcm, usingLibp2p } from './rtc';
 import { RtcChannel, RtcNode } from './rtcNode';
 
@@ -14,13 +15,19 @@ const P2P_PROTOCOL = '/spore/p2p/1';
 const RADIO_PROTOCOL = '/spore/radio/1';
 
 export interface Libp2pSettings {
+  /** `builtin`: Spore runs (and updates) its own rtc-node. `local`: an rtc-node already running
+   * on this machine, at `localNodeUrl`; its own settings (relays, relaying) are its own. */
+  node: 'builtin' | 'local';
+  /** The local node's protocol-v3 WebSocket. */
+  localNodeUrl: string;
   /** Relay multiaddrs ending in /p2p/<id> to start from; the node picks relays to reserve on. */
   relays: string[];
   /** Relay (metered) for other peers when we're publicly reachable. */
   relayForOthers: boolean;
-  /** Host an onion service and use Tor as the last resort. */
+  /** Reach peers over Tor as the last resort, and be reachable at our onion address. */
   torFallback: boolean;
-  /** Tor only: peers and the directory never learn our IP. */
+  /** An identity of our own that only uses Tor (a new peer id each start): peers and the
+   * directory never learn our IP. */
   onionOnly: boolean;
 }
 
@@ -32,7 +39,10 @@ const SETTINGS_KEY = 'spore_libp2p_settings';
 export const DEFAULT_RELAYS = [
   '/ip4/65.21.82.174/udp/4001/quic-v1/p2p/12D3KooWSmjaPQihdewZJfqxdDP2GMBmgSZrWw3SVwX2yKdy7USt',
 ];
+export const DEFAULT_LOCAL_NODE = 'ws://127.0.0.1:7700/v3';
 const DEFAULT_SETTINGS: Libp2pSettings = {
+  node: 'builtin',
+  localNodeUrl: DEFAULT_LOCAL_NODE,
   relays: DEFAULT_RELAYS,
   relayForOthers: false,
   torFallback: true,
@@ -46,6 +56,35 @@ export function getLibp2pSettings(): Libp2pSettings {
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
+}
+
+export function usingLocalNode(): boolean {
+  return getLibp2pSettings().node === 'local';
+}
+
+/** `ws://host:port/v3` → `http://host:port/`: the node's admin interface and approval pages. */
+function httpBase(url: string): string {
+  const parsed = new URL(url);
+  return `${parsed.protocol === 'wss:' ? 'https:' : 'http:'}//${parsed.host}/`;
+}
+
+/** Connects to an rtc-node the user runs. The first time (or after they revoked us), its user
+ * allows Spore on the node's approval page, which opens in the system browser; the token it
+ * gives is kept for next time. */
+async function connectLocal(url: string, tor: boolean, onionOnly: boolean): Promise<RtcNode> {
+  const key = `spore_rtc_node_token:${url}`;
+  const node = await RtcNode.connect(url, {
+    tor,
+    onionOnly,
+    token: localStorage.getItem(key) ?? undefined,
+    onPermission: (ui) => {
+      console.info('[libp2p] asking the local rtc-node for permission:', ui);
+      void openUrl(ui).catch((err) => console.error('[libp2p] opening the approval page failed:', err));
+    },
+  });
+  if (node.tokenRejected) localStorage.removeItem(key);
+  if (node.token) localStorage.setItem(key, node.token);
+  return node;
 }
 
 export function setLibp2pSettings(settings: Libp2pSettings): void {
@@ -140,12 +179,21 @@ class Libp2pLink {
   }
 
   private async launch(): Promise<{ node: RtcNode; info: Libp2pInfo }> {
-    const { url, warnings } = await invoke<{ url: string; warnings: string[] }>('rtc_node_start', {
-      settings: getLibp2pSettings(),
-      origin: window.location.origin,
-    });
+    const settings = getLibp2pSettings();
+    const { torFallback: tor, onionOnly } = settings;
+    let node: RtcNode;
+    let warnings: string[] = [];
+    if (settings.node === 'local') {
+      node = await connectLocal(settings.localNodeUrl, tor, onionOnly);
+    } else {
+      const started = await invoke<{ url: string; token: string; warnings: string[] }>('rtc_node_start', {
+        settings,
+        origin: window.location.origin,
+      });
+      warnings = started.warnings;
+      node = await RtcNode.connect(started.url, { token: started.token, tor, onionOnly });
+    }
     for (const warning of warnings) console.warn('[libp2p]', warning);
-    const node = await RtcNode.connect(url);
     node.addEventListener('close', () => {
       console.warn('[libp2p] connection to rtc-node closed');
       this.started = null; // the next start() reconnects (or restarts the node)
@@ -170,7 +218,7 @@ class Libp2pLink {
     this.broadcast?.stopTap();
     this.broadcast = null;
     if (started) (await started.catch(() => null))?.node.close();
-    await invoke('rtc_node_stop');
+    if (!usingLocalNode()) await invoke('rtc_node_stop');
   }
 
   checkRuntimeUpdate(): Promise<RuntimeUpdate> {
@@ -189,19 +237,21 @@ class Libp2pLink {
   /** The node's connection graph as SVG, rendered by rtc-node; null if it isn't running. */
   async graphSvg(): Promise<string | null> {
     if (!this.started) return null;
-    await this.node();
-    return invoke<string>('rtc_node_graph_svg');
+    const node = await this.node();
+    return usingLocalNode() ? node.graph() : invoke<string>('rtc_node_graph_svg');
   }
 
   /** Opens rtc-node's own admin web UI in the system browser. */
   async openAdmin(): Promise<void> {
     await this.node();
-    await invoke('rtc_node_open_admin');
+    if (usingLocalNode()) await openUrl(httpBase(getLibp2pSettings().localNodeUrl));
+    else await invoke('rtc_node_open_admin');
   }
 
-  /** The multiaddrs the node listens on and is reachable at; null if it isn't running. */
+  /** The multiaddrs the node listens on and is reachable at; null if it isn't running, or isn't
+   * Spore's own (a local node's admin API isn't Spore's to read; its interface shows them). */
   async addrs(): Promise<string[] | null> {
-    if (!this.started) return null;
+    if (!this.started || usingLocalNode()) return null;
     await this.node();
     return invoke<string[]>('rtc_node_addrs');
   }
@@ -408,7 +458,8 @@ export const libp2p = new Libp2pLink();
 
 // Switching backend reloads only the webview; rtc-node, a Rust-side child process, outlives it.
 // Outside libp2p mode, stop one left over from before the switch (lp2p: radio invites restart it).
-if (!usingLibp2p()) void invoke('rtc_node_stop').catch((err) => console.warn('[libp2p] stopping rtc-node failed:', err));
+// Not in libp2p mode, or using a local node: Spore's own node (left from before a reload) stops.
+if (!usingLibp2p() || usingLocalNode()) void invoke('rtc_node_stop').catch((err) => console.warn('[libp2p] stopping rtc-node failed:', err));
 
 /** Radio invite codes for libp2p mode: no answer code needed, listeners dial the broadcaster. */
 const INVITE_PREFIX = 'lp2p:';

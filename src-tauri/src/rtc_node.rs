@@ -41,21 +41,25 @@ pub struct Libp2pSettings {
     /// Relays to start from (rtc-node's `--bootstrap`); empty means rtc-node's built-in list.
     relays: Vec<String>,
     relay_for_others: bool,
-    tor_fallback: bool,
+    /// Spore's own channels use only an onion identity; the node then doesn't relay for others
+    /// either. Tor itself is the session's choice (rtc-node protocol v2 and up), not a node flag.
     onion_only: bool,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeInfo {
-    /// The node's WebSocket, token included.
+    /// The node's WebSocket (protocol v3).
     url: String,
+    /// The node's `--token`: Spore sends it in `hello`, which lets it do everything.
+    token: String,
     /// Non-fatal problems, e.g. no update check while offline.
     warnings: Vec<String>,
 }
 
 struct Running {
     child: Child,
+    token: String,
     /// The flags it was started with (without port and token), to tell whether a restart is due.
     args: Vec<String>,
     url: String,
@@ -221,18 +225,11 @@ async fn ensure_binary(dir: &Path, warnings: &mut Vec<String>) -> Result<PathBuf
 fn node_args(settings: &Libp2pSettings, state_dir: &Path, origin: &str) -> Vec<String> {
     // Spore downloads and updates the binary itself; the node must not swap it out underneath us.
     let mut args = vec!["--state-dir".into(), state_dir.display().to_string(), "--allow-origin".into(), origin.into(), "--auto-update".into(), "false".into()];
-    if settings.onion_only {
-        args.push("--onion-only".into());
-    } else {
-        for relay in &settings.relays {
-            args.extend(["--bootstrap".into(), relay.clone()]);
-        }
-        if settings.relay_for_others {
-            args.push("--is-relay".into());
-        }
-        if settings.tor_fallback {
-            args.push("--tor".into());
-        }
+    for relay in &settings.relays {
+        args.extend(["--bootstrap".into(), relay.clone()]);
+    }
+    if settings.relay_for_others && !settings.onion_only {
+        args.push("--is-relay".into());
     }
     args
 }
@@ -295,7 +292,7 @@ async fn spawn(bin: &Path, args: &[String]) -> Result<Running, String> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     debug!("rtc-node up on {ws_listen}");
-    Ok(Running { child, args: args.to_vec(), url: format!("ws://{ws_listen}/v1?token={token}"), admin: format!("http://{ws_listen}") })
+    Ok(Running { child, args: args.to_vec(), url: format!("ws://{ws_listen}/v3"), token, admin: format!("http://{ws_listen}") })
 }
 
 /// Starts the node, or returns the running one if it has the same settings. `origin` is the
@@ -315,7 +312,7 @@ pub async fn rtc_node_start(
         && r.args == args
         && r.child.try_wait().map_err(err)?.is_none()
     {
-        return Ok(NodeInfo { url: r.url.clone(), warnings: vec![] });
+        return Ok(NodeInfo { url: r.url.clone(), token: r.token.clone(), warnings: vec![] });
     }
     if let Some(mut old) = running.take() {
         debug!("restarting rtc-node with new settings");
@@ -324,7 +321,7 @@ pub async fn rtc_node_start(
     let mut warnings = vec![];
     let bin = ensure_binary(&bin_dir(&app)?, &mut warnings).await?;
     let started = spawn(&bin, &args).await?;
-    let info = NodeInfo { url: started.url.clone(), warnings };
+    let info = NodeInfo { url: started.url.clone(), token: started.token.clone(), warnings };
     *running = Some(started);
     Ok(info)
 }
@@ -498,15 +495,14 @@ mod tests {
         let settings = |onion_only| Libp2pSettings {
             relays: vec!["/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooWa".into()],
             relay_for_others: true,
-            tor_fallback: true,
             onion_only,
         };
         let args = node_args(&settings(false), dir, "tauri://localhost");
         assert_eq!(
             args,
-            ["--state-dir", "state", "--allow-origin", "tauri://localhost", "--auto-update", "false", "--bootstrap", "/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooWa", "--is-relay", "--tor"]
+            ["--state-dir", "state", "--allow-origin", "tauri://localhost", "--auto-update", "false", "--bootstrap", "/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooWa", "--is-relay"]
         );
-        // Onion-only ignores the clearnet options.
-        assert_eq!(node_args(&settings(true), dir, "o")[6..], ["--onion-only"]);
+        // Onion-only is the session's (protocol v2 and up); the node just doesn't relay then.
+        assert_eq!(node_args(&settings(true), dir, "o")[6..], ["--bootstrap", "/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooWa"]);
     }
 }

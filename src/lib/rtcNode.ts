@@ -1,7 +1,8 @@
-// A client for rtc-node's WebSocket protocol (libp2p-rtc's PROTOCOL.md), ported from
-// libp2p-rtc/examples/call/rtc-node.js.
+// A client for rtc-node's WebSocket protocol, version 3 (libp2p-rtc's PROTOCOL.md), ported from
+// libp2p-rtc/examples/call/rtc-node.js. The session uses one identity: the node's own (with or
+// without Tor), or an onion-only one made for it (a new peer id each time).
 //
-//   const node = await RtcNode.connect('ws://127.0.0.1:7700/v1?token=…');
+//   const node = await RtcNode.connect('ws://127.0.0.1:7700/v3', { token, tor: true });
 //   await node.register('/chat/1', (channel) => channel.addEventListener('message', ...));
 //   const channel = await node.open(peerId, '/chat/1', { hint });
 //   await channel.write(bytes);
@@ -23,6 +24,20 @@ export interface ChannelError {
 
 type Pending = { resolve: (value: any) => void; reject: (err: Error) => void; map?: (ok: any) => unknown };
 
+export interface Identity {
+  /** The node's own identity: Tor as the last resort, and its onion address in the hint. */
+  tor?: boolean;
+  /** Instead, an identity of this session's that only uses Tor: peers never learn our IP. */
+  onionOnly?: boolean;
+  /** The node's `--token` (Spore's built-in node), or a token an earlier approval gave us. */
+  token?: string;
+  /** Without a (valid) token, the node asks its user: show them `ui`, the node's approval page.
+   * `connect` resolves once they allowed us. Unset, a challenge is an error. */
+  onPermission?: (ui: string) => void;
+}
+
+type Hello = Record<'regular' | 'onion', { peerId: string; hint: string } | null>;
+
 export class RtcNode extends EventTarget {
   private ws!: WebSocket;
   private nextId = 1;
@@ -32,26 +47,52 @@ export class RtcNode extends EventTarget {
   peerId = '';
   hint = '';
   closed = false;
+  /** A token the node gave us (after approval): keep it for the next `connect`. */
+  token: string | null = null;
+  /** Whether the token we connected with was refused (unknown, revoked): forget it. */
+  tokenRejected = false;
+  private granted: { resolve: (msg: any) => void; reject: (err: Error) => void } | null = null;
 
-  /** Connects and says hello. `url` may carry `?token=…`. */
-  static async connect(url: string): Promise<RtcNode> {
+  /** Connects and says hello, authorized by `identity.token`. */
+  static async connect(url: string, identity: Identity = {}): Promise<RtcNode> {
     const node = new RtcNode();
-    await node.open_(url);
+    await node.open_(url, identity);
     return node;
   }
 
-  private open_(url: string): Promise<void> {
+  private open_(url: string, { tor = true, onionOnly = false, token, onPermission }: Identity): Promise<void> {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url, 'libp2p-rtc.v1');
+      const ws = new WebSocket(url, 'libp2p-rtc.v3');
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
       let opened = false;
       ws.onopen = async () => {
         opened = true;
         try {
-          const hello = await this.request<{ peerId: string; hint: string }>('hello', { version: 1 });
-          this.peerId = hello.peerId;
-          this.hint = hello.hint;
+          const asked = onionOnly ? { regular: false, onionOnly: true } : { regular: { tor } };
+          let hello = await this.request<Hello & { challenge?: { ui: string }; rejected?: string; token?: string }>('hello', {
+            version: 3,
+            ...asked,
+            app: 'Spore',
+            // What Spore asks a local node's user for (its built-in node's token allows everything).
+            scopes: { protocols: ['/spore/'], status: true },
+            auth: token ? { token } : null,
+          });
+          if (hello.challenge) {
+            this.tokenRejected = !!hello.rejected;
+            if (!onPermission) throw new Error(`rtc-node didn't accept Spore's token${hello.rejected ? ` (${hello.rejected})` : ''}`);
+            const granted = new Promise<any>((ok, fail) => (this.granted = { resolve: ok, reject: fail }));
+            onPermission(hello.challenge.ui);
+            const answer = await granted;
+            this.token = answer.token;
+            hello = answer.hello;
+          } else if (hello.token) {
+            this.token = hello.token;
+          }
+          const ours = onionOnly ? hello.onion : hello.regular;
+          if (!ours) throw new Error('rtc-node gave this session no identity');
+          this.peerId = ours.peerId;
+          this.hint = ours.hint;
           resolve();
         } catch (e) {
           reject(e as Error);
@@ -106,6 +147,11 @@ export class RtcNode extends EventTarget {
     return this.request<T>('status');
   }
 
+  /** The node's connection graph, as an SVG document. */
+  async graph(): Promise<string> {
+    return (await this.request<{ svg: string }>('graph')).svg;
+  }
+
   private channel(id: number, peer: string, protocol: string): RtcChannel {
     const channel = new RtcChannel(this.ws, (op, params) => this.request(op, params), id, peer, protocol);
     this.channels.set(id, channel);
@@ -126,6 +172,11 @@ export class RtcNode extends EventTarget {
     }
     const channel = this.channels.get(msg.ch);
     switch (msg.ev) {
+      case 'auth':
+        if (msg.granted) this.granted?.resolve(msg);
+        else this.granted?.reject(new RtcError({ code: 'denied', message: 'Spore was not allowed on this rtc-node' }));
+        this.granted = null;
+        break;
       case 'incoming': {
         const created = this.channel(msg.ch, msg.peer, msg.protocol);
         const handler = this.handlers.get(msg.protocol);
@@ -146,6 +197,8 @@ export class RtcNode extends EventTarget {
         channel?._closed(msg.error);
         break;
       case 'hint':
+        // Only the regular identity's hint changes; an onion-only one's address is fixed.
+        if (msg.as !== 'regular') break;
         this.hint = msg.hint;
         this.dispatchEvent(new CustomEvent('hint', { detail: msg.hint }));
         break;
