@@ -255,6 +255,7 @@ pub fn run() {
             rtc_node::radio_encode_stop,
             rtc_node::radio_decode,
             rtc_node::radio_decode_reset,
+            system_audio::system_audio_devices,
             system_audio::system_audio_start,
             system_audio::system_audio_stop,
             contract_pointer::verify_contract_pointer
