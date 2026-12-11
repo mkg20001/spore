@@ -137,7 +137,7 @@ const Libp2pSection: FC = () => {
       {toggle(
         'onionOnly',
         'Onion-only privacy mode',
-        'Use only Tor, so peers and the directory never see your IP address. Disables relays and direct connections.'
+        'Use a Tor-only identity, so peers and the directory never see your IP address. Its peer ID is new each time Spore starts. No relays or direct connections for Spore’s own traffic.'
       )}
       <button
         onClick={save}

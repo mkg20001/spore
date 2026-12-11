@@ -1,7 +1,8 @@
-// A client for rtc-node's WebSocket protocol (libp2p-rtc's PROTOCOL.md), ported from
-// libp2p-rtc/examples/call/rtc-node.js.
+// A client for rtc-node's WebSocket protocol, version 2 (libp2p-rtc's PROTOCOL.md), ported from
+// libp2p-rtc/examples/call/rtc-node.js. The session uses one identity: the node's own (with or
+// without Tor), or an onion-only one made for it (a new peer id each time).
 //
-//   const node = await RtcNode.connect('ws://127.0.0.1:7700/v1?token=…');
+//   const node = await RtcNode.connect('ws://127.0.0.1:7700/v2?token=…', { tor: true });
 //   await node.register('/chat/1', (channel) => channel.addEventListener('message', ...));
 //   const channel = await node.open(peerId, '/chat/1', { hint });
 //   await channel.write(bytes);
@@ -23,6 +24,15 @@ export interface ChannelError {
 
 type Pending = { resolve: (value: any) => void; reject: (err: Error) => void; map?: (ok: any) => unknown };
 
+export interface Identity {
+  /** The node's own identity: Tor as the last resort, and its onion address in the hint. */
+  tor?: boolean;
+  /** Instead, an identity of this session's that only uses Tor: peers never learn our IP. */
+  onionOnly?: boolean;
+}
+
+type Hello = Record<'regular' | 'onion', { peerId: string; hint: string } | null>;
+
 export class RtcNode extends EventTarget {
   private ws!: WebSocket;
   private nextId = 1;
@@ -34,24 +44,27 @@ export class RtcNode extends EventTarget {
   closed = false;
 
   /** Connects and says hello. `url` may carry `?token=…`. */
-  static async connect(url: string): Promise<RtcNode> {
+  static async connect(url: string, identity: Identity = {}): Promise<RtcNode> {
     const node = new RtcNode();
-    await node.open_(url);
+    await node.open_(url, identity);
     return node;
   }
 
-  private open_(url: string): Promise<void> {
+  private open_(url: string, { tor = true, onionOnly = false }: Identity): Promise<void> {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url, 'libp2p-rtc.v1');
+      const ws = new WebSocket(url, 'libp2p-rtc.v2');
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
       let opened = false;
       ws.onopen = async () => {
         opened = true;
         try {
-          const hello = await this.request<{ peerId: string; hint: string }>('hello', { version: 1 });
-          this.peerId = hello.peerId;
-          this.hint = hello.hint;
+          const asked = onionOnly ? { regular: false, onionOnly: true } : { regular: { tor } };
+          const hello = await this.request<Hello>('hello', { version: 2, ...asked });
+          const ours = onionOnly ? hello.onion : hello.regular;
+          if (!ours) throw new Error('rtc-node gave this session no identity');
+          this.peerId = ours.peerId;
+          this.hint = ours.hint;
           resolve();
         } catch (e) {
           reject(e as Error);
@@ -146,6 +159,8 @@ export class RtcNode extends EventTarget {
         channel?._closed(msg.error);
         break;
       case 'hint':
+        // Only the regular identity's hint changes; an onion-only one's address is fixed.
+        if (msg.as !== 'regular') break;
         this.hint = msg.hint;
         this.dispatchEvent(new CustomEvent('hint', { detail: msg.hint }));
         break;
