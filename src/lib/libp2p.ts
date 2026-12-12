@@ -124,6 +124,9 @@ export type Reachability = 'public' | 'relayed' | 'disconnected';
 
 const decoder = new TextDecoder();
 
+/** How long a relay listener waits before telling the broadcaster it's listening again. */
+const PRESENCE_RETRY_MS = 10_000;
+
 /** Per-listener radio packet counts, logged when the listener leaves. */
 const radioStats = new WeakMap<RtcChannel, { sent: number; dropped: number }>();
 
@@ -582,9 +585,12 @@ class Libp2pLink {
       this.stopPlayer();
       throw err;
     }
-    if (player.sub) {
-      // Tells the broadcaster we're listening, and brings the stream's new ticket when it moves
-      // relays. Audio doesn't depend on it.
+    // Tells the broadcaster we're listening (it counts us by this channel), and brings the
+    // stream's new ticket when it moves relays. Audio doesn't depend on it, so it's retried
+    // quietly while we're on the relay: the broadcaster may not be reachable yet.
+    const presence = (): void => {
+      if (this.player !== player || !player.sub) return;
+      const retry = () => this.player === player && player.sub && setTimeout(presence, PRESENCE_RETRY_MS);
       node
         .open(peer, RADIO_PROTOCOL, { hint })
         .then(async (channel) => {
@@ -595,9 +601,18 @@ class Libp2pLink {
             const moved = decoder.decode((e as CustomEvent<Uint8Array>).detail);
             subscribe(moved).catch((err) => console.warn('[libp2p] radio: following the stream to its new relay failed:', err));
           });
+          channel.addEventListener('closed', () => {
+            if (player.channel !== channel) return; // replaced, e.g. by tuning in directly
+            player.channel = null;
+            retry();
+          });
         })
-        .catch((err) => console.info("[libp2p] radio: can't reach the broadcaster; listening through the relay only:", err));
-    }
+        .catch((err) => {
+          console.warn("[libp2p] radio: can't reach the broadcaster, so it doesn't count us; listening through the relay, retrying:", err);
+          retry();
+        });
+    };
+    presence();
     return { session, stream };
   }
 

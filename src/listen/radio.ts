@@ -72,6 +72,9 @@ function opusDecoder(push: (pcm: Int16Array) => void) {
   };
 }
 
+/** How long to wait before telling the broadcaster we're listening again. */
+const PRESENCE_RETRY_MS = 10_000;
+
 /**
  * Tunes in to the broadcast an `lp2p:` invite points at; resolves to the playing audio and a stop
  * function. Call it from a click handler: the AudioContext is created before the first await.
@@ -143,9 +146,12 @@ export async function tuneIn(inviteCode: string, cb: TuneInCallbacks): Promise<{
     }
     if (!sub) await direct();
 
-    if (sub) {
-      // Tells the broadcaster we're listening, and brings the stream's new ticket when it moves
-      // relays. Audio doesn't depend on it.
+    // Tells the broadcaster we're listening (it counts us by this channel), and brings the
+    // stream's new ticket when it moves relays. Audio doesn't depend on it, so it's retried
+    // quietly while we're on the relay: the broadcaster may not be reachable yet.
+    const presence = (): void => {
+      if (stopped || !sub) return;
+      const retry = () => !stopped && sub && setTimeout(presence, PRESENCE_RETRY_MS);
       rtc
         .open(invite.peer, RADIO_PROTOCOL, { hint: invite.hint })
         .then(async (ch) => {
@@ -157,9 +163,18 @@ export async function tuneIn(inviteCode: string, cb: TuneInCallbacks): Promise<{
             const moved = text.decode((e as CustomEvent<Uint8Array>).detail);
             subscribe(moved).catch((err) => console.warn('[listen] following the stream to its new relay failed:', err));
           });
+          ch.addEventListener('closed', () => {
+            if (channel !== ch) return; // replaced, e.g. by tuning in directly
+            channel = null;
+            retry();
+          });
         })
-        .catch((err) => console.info("[listen] can't reach the broadcaster; listening through the relay only:", err));
-    }
+        .catch((err) => {
+          console.warn("[listen] can't reach the broadcaster, so it doesn't count us; listening through the relay, retrying:", err);
+          retry();
+        });
+    };
+    presence();
   } catch (err) {
     stop();
     throw err;
