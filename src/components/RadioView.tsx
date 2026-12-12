@@ -60,7 +60,7 @@ type BroadcastSourceMode = 'playlist' | 'mic' | 'system' | 'url';
 interface Libp2pPeerInfo {
   id: string;
   state: RTCPeerConnectionState;
-  peer: string | null;
+  peer: string;
   relayed: boolean;
 }
 
@@ -447,10 +447,10 @@ export const RadioView: FC<RadioViewProps> = ({
   // holding it. Declared before the Freenet broadcaster, which hands that invite out.
   useEffect(() => {
     if (!isBroadcasting || !activeBroadcastStream || !usingLibp2p()) return;
-    libp2p.onRadioListener = (ticket, session) => {
+    libp2p.onRadioListener = (peer, session) => {
       const update = () => {
-        const info = { id: ticket, state: session.connectionState, peer: session.peer, relayed: session.relayed };
-        setLibp2pPeers((prev) => (prev.some((p) => p.id === ticket) ? prev.map((p) => (p.id === ticket ? info : p)) : [...prev, info]));
+        const info = { id: peer, state: session.connectionState, peer, relayed: session.relayed };
+        setLibp2pPeers((prev) => (prev.some((p) => p.id === peer) ? prev.map((p) => (p.id === peer ? info : p)) : [...prev, info]));
       };
       session.addEventListener('connectionstatechange', update);
       update();
@@ -1026,8 +1026,8 @@ export const RadioView: FC<RadioViewProps> = ({
                   {peers.map((p, i) => (
                     <div key={p.id} className="flex items-center justify-between text-[11px] font-mono text-neutral-400">
                       {p.peer !== undefined ? (
-                        <span title={p.peer ?? undefined}>
-                          {p.peer ? shortPeer(p.peer) : `Listener #${i + 1}`}{' '}
+                        <span title={p.peer}>
+                          {shortPeer(p.peer)}{' '}
                           <span className="text-neutral-500">{p.relayed ? 'via relay' : 'direct'}</span>
                         </span>
                       ) : (

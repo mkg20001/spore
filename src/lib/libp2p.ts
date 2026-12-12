@@ -165,13 +165,35 @@ interface Broadcast {
   stream: { channel: RtcChannel; ticket: string } | null;
 }
 
+/**
+ * A radio listener, known by its PeerId (libp2p authenticates it): from its channel to us, or
+ * from the relay saying it subscribed. It's listening while either is up.
+ */
+interface RadioListener {
+  session: Libp2pRadioSession;
+  /** Its latest channel: audio from us, or presence when it's on the relay. */
+  channel: RtcChannel | null;
+  channelUp: boolean;
+  /** Subscribed on our relay, by the relay's word (relays from before that never say). */
+  subscribed: boolean;
+}
+
+/** Brings a listener's session up to date: connected while it's subscribed or its channel is up. */
+function refreshListener(listener: RadioListener, presence: Set<RtcChannel>) {
+  const { session } = listener;
+  session.relayed = listener.subscribed || (listener.channel !== null && presence.has(listener.channel));
+  session.connectionState = listener.subscribed || listener.channelUp ? 'connected' : 'disconnected';
+  // Even if the state is the same: the route may have changed.
+  session.dispatchEvent(new Event('connectionstatechange'));
+}
+
 class Libp2pLink {
   private started: Promise<{ node: RtcNode; info: Libp2pInfo }> | null = null;
   private readonly channels = new Map<number, RtcChannel>();
-  /** Radio listeners by the ticket they tuned in with: each follows the listener's latest channel. */
-  private readonly radioListeners = new Map<string, { session: Libp2pRadioSession; channel: RtcChannel | null }>();
-  /** Called with each new radio listener (a ticket we haven't seen in this broadcast). */
-  onRadioListener: ((ticket: string, session: Libp2pRadioSession) => void) | null = null;
+  /** Radio listeners by PeerId. */
+  private readonly radioListeners = new Map<string, RadioListener>();
+  /** Called with each new radio listener (a PeerId we haven't seen in this broadcast). */
+  onRadioListener: ((peer: string, session: Libp2pRadioSession) => void) | null = null;
   /** Called for channels remote peers open. */
   onChannel: ((dc: RTCDataChannel, peer: string, label: string) => void) | null = null;
   /** Our addresses AutoNAT confirmed reachable from outside (`reachability` node events). */
@@ -352,24 +374,29 @@ class Libp2pLink {
     return encodeLibp2pInvite(peerId, await this.hint, this.broadcast?.stream?.ticket ?? null);
   }
 
-  /**
-   * A listener opened a radio channel: its first message is their ticket. A new ticket is a new
-   * listener, with a session that's disconnected while their channel is lost and connected again
-   * once they tune in again. Closing the session drops the listener.
-   */
-  private addRadioListener(ticket: string) {
-    const listener = {
+  /** The listener with PeerId `peer`, added if it's new. Closing its session drops it. */
+  private radioListener(peer: string): RadioListener {
+    const known = this.radioListeners.get(peer);
+    if (known) return known;
+    const listener: RadioListener = {
       session: new Libp2pRadioSession(() => {
         listener.channel?.reset();
-        if (this.radioListeners.get(ticket) === listener) this.radioListeners.delete(ticket);
+        if (this.radioListeners.get(peer) === listener) this.radioListeners.delete(peer);
       }, 'connecting'),
-      channel: null as RtcChannel | null,
+      channel: null,
+      channelUp: false,
+      subscribed: false,
     };
-    this.radioListeners.set(ticket, listener);
-    this.onRadioListener?.(ticket, listener.session);
+    listener.session.peer = peer;
+    this.radioListeners.set(peer, listener);
+    this.onRadioListener?.(peer, listener.session);
     return listener;
   }
 
+  /**
+   * A listener opened a radio channel: its first message is its ticket, which we don't need
+   * (the PeerId says who it is) but Spore from before listener-made tickets does.
+   */
   private onListener(channel: RtcChannel) {
     const broadcast = this.broadcast;
     if (!broadcast) {
@@ -381,36 +408,32 @@ class Libp2pLink {
       (e) => {
         const [ticket, mode] = decoder.decode((e as CustomEvent<Uint8Array>).detail).split(' ');
         if (!ticket || this.broadcast !== broadcast) return channel.reset();
-        const listener = this.radioListeners.get(ticket) ?? this.addRadioListener(ticket);
-        const { session } = listener;
-        // Tickets aren't secret (Freenet rooms are public): only their peer can tune in again with one.
-        if (session.peer && session.peer !== channel.peer) {
-          console.info(`[libp2p] radio: ${channel.peer} tuned in with ${session.peer}'s ticket`);
-          return channel.reset();
-        }
+        const listener = this.radioListener(channel.peer);
         listener.channel?.reset(); // tuned in again: the new channel replaces the old one
         listener.channel = channel;
-        session.peer = channel.peer;
+        listener.channelUp = true;
         const stats = { sent: 0, dropped: 0 };
         radioStats.set(channel, stats);
         const relayed = mode === 'stream';
         (relayed ? broadcast.presence : broadcast.listeners).add(channel);
-        session.relayed = relayed;
-        session.connectionState = 'connected';
-        session.dispatchEvent(new Event('connectionstatechange')); // even if connected: the route may have changed
+        refreshListener(listener, broadcast.presence);
         const listening = broadcast.listeners.size + broadcast.presence.size;
         console.info(`[libp2p] radio: ${channel.peer} tuned in${relayed ? ' through the relay' : ''} (${listening} listening)`);
         const current = () => listener.channel === channel;
-        channel.addEventListener('stalled', () => current() && session.setState('disconnected'));
-        channel.addEventListener('resumed', () => current() && session.setState('connected'));
+        const up = (on: boolean) => {
+          if (!current()) return;
+          listener.channelUp = on;
+          refreshListener(listener, broadcast.presence);
+        };
+        channel.addEventListener('stalled', () => up(false));
+        channel.addEventListener('resumed', () => up(true));
         channel.addEventListener('closed', () => {
-          broadcast.listeners.delete(channel);
-          broadcast.presence.delete(channel);
           // Dropped = no credit from the node: the listener is behind, or the channel never got going.
           console.info(`[libp2p] radio: ${channel.peer} left (sent ${stats.sent} packets, dropped ${stats.dropped}, credit ${channel.credit})`);
-          if (!current()) return;
-          listener.channel = null;
-          session.setState('disconnected');
+          up(false);
+          broadcast.listeners.delete(channel);
+          broadcast.presence.delete(channel);
+          if (current()) listener.channel = null;
         });
       },
       { once: true }
@@ -491,10 +514,26 @@ class Libp2pLink {
         console.info('[libp2p] radio: the broadcast moved to another relay');
         for (const listener of broadcast.presence) listener.send(published.ticket);
       });
+      // Who listens on the relay, from relays that say.
+      const subscribed = (on: boolean) => (e: Event) => {
+        if (this.broadcast !== broadcast) return;
+        const peer = (e as CustomEvent<string>).detail;
+        const listener = on ? this.radioListener(peer) : this.radioListeners.get(peer);
+        if (!listener) return;
+        listener.subscribed = on;
+        refreshListener(listener, broadcast.presence);
+      };
+      channel.addEventListener('subscribed', subscribed(true));
+      channel.addEventListener('unsubscribed', subscribed(false));
       channel.addEventListener('closed', (e) => {
         const error = (e as CustomEvent).detail;
         if (error) console.warn(`[libp2p] radio: the relayed stream ended: ${error.code}: ${error.message}`);
         if (broadcast.stream === published) broadcast.stream = null;
+        for (const listener of this.radioListeners.values()) {
+          if (!listener.subscribed) continue;
+          listener.subscribed = false;
+          refreshListener(listener, broadcast.presence);
+        }
       });
     } catch (err) {
       console.warn('[libp2p] radio: no relay took the broadcast; listeners tune in directly:', err);
