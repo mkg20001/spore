@@ -78,6 +78,8 @@ function opusDecoder(push: (pcm: Int16Array) => void) {
  */
 export async function tuneIn(inviteCode: string, cb: TuneInCallbacks): Promise<{ stream: MediaStream; stop: () => void }> {
   const invite = decodeLibp2pInvite(inviteCode);
+  // Ours for this tune-in: the broadcaster counts us as one listener across reconnects.
+  const ticket = invite.ticket ?? crypto.randomUUID();
   const { ctx, pcm, stream } = startPcmPlayback();
   const opus = opusDecoder((frame) => pcm.push(frame));
   let stopped = false;
@@ -99,7 +101,7 @@ export async function tuneIn(inviteCode: string, cb: TuneInCallbacks): Promise<{
     // The broadcaster sends us the packets itself.
     const direct = async () => {
       const ch = await rtc.open(invite.peer, RADIO_PROTOCOL, { hint: invite.hint });
-      await ch.write(invite.ticket);
+      await ch.write(ticket);
       if (stopped) return ch.reset();
       channel?.reset();
       channel = ch;
@@ -147,7 +149,7 @@ export async function tuneIn(inviteCode: string, cb: TuneInCallbacks): Promise<{
       rtc
         .open(invite.peer, RADIO_PROTOCOL, { hint: invite.hint })
         .then(async (ch) => {
-          await ch.write(`${invite.ticket} stream`);
+          await ch.write(`${ticket} stream`);
           if (stopped || !sub) return ch.reset();
           channel = ch;
           const text = new TextDecoder();

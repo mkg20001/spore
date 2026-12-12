@@ -24,7 +24,8 @@ import { Track } from '../types';
 import { lobby } from '../lib/freenetLobby';
 import { StationHeader } from './StationHeader';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
-import { newAudioContext, startPcmPlayback } from '../lib/rtc';
+import { newAudioContext, startPcmPlayback, usingLibp2p } from '../lib/rtc';
+import { libp2p } from '../lib/libp2p';
 import { createRadioOffer, completeRadioOffer, inviteNeedsAnswer } from '../lib/webrtcSignal';
 import {
   FreenetRadioBroadcaster,
@@ -159,17 +160,20 @@ export const RadioView: FC<RadioViewProps> = ({
   // --- Freenet P2P Broadcast (1-click automatic signaling) ---
   const broadcasterRef = useRef<FreenetRadioBroadcaster | null>(null);
   const [freenetPeers, setFreenetPeers] = useState<ListenerPeerInfo[]>([]);
+  // libp2p listeners, however they got the station's invite (Freenet, or a shared code).
+  const [libp2pPeers, setLibp2pPeers] = useState<ListenerPeerInfo[]>([]);
+  const peers = [...freenetPeers, ...libp2pPeers];
   const [freenetStatus, setFreenetStatus] = useState<string | null>(null);
   const [freenetError, setFreenetError] = useState<string | null>(null);
 
   // --- Manual WebRTC fallback (no Freenet) ---
   const [listenerConnections, setListenerConnections] = useState<ListenerConnection[]>([]);
-  const [pendingInvite, setPendingInvite] = useState<{ pc: RTCPeerConnection; code: string } | null>(null);
+  const [pendingInvite, setPendingInvite] = useState<{ pc: RTCPeerConnection | null; code: string } | null>(null);
   const [pendingAnswerInput, setPendingAnswerInput] = useState('');
   const [inviteCopied, setInviteCopied] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const listenersCount =
-    freenetPeers.filter((c) => c.state === 'connected').length +
+    peers.filter((c) => c.state === 'connected').length +
     listenerConnections.filter((c) => c.state === 'connected').length;
 
   const handleGenerateInvite = async () => {
@@ -180,20 +184,21 @@ export const RadioView: FC<RadioViewProps> = ({
     }
     try {
       const { pc, inviteCode } = await createRadioOffer(activeBroadcastStream);
+      setPendingInvite({ pc, code: inviteCode });
+      setPendingAnswerInput('');
+      if (!pc) return; // libp2p: the station's invite; listeners show up in libp2pPeers
       const id = `listener-${Date.now()}`;
       pc.addEventListener('connectionstatechange', () => {
         setListenerConnections((prev) => prev.map((c) => (c.id === id ? { ...c, state: pc.connectionState } : c)));
       });
       setListenerConnections((prev) => [...prev, { id, pc, state: pc.connectionState }]);
-      setPendingInvite({ pc, code: inviteCode });
-      setPendingAnswerInput('');
     } catch (err) {
       setInviteError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleCompleteInvite = async () => {
-    if (!pendingInvite || !pendingAnswerInput.trim()) return;
+    if (!pendingInvite?.pc || !pendingAnswerInput.trim()) return;
     try {
       await completeRadioOffer(pendingInvite.pc, pendingAnswerInput.trim());
       setPendingInvite(null);
@@ -428,6 +433,25 @@ export const RadioView: FC<RadioViewProps> = ({
       stopExternalSource();
     };
   }, []);
+
+  // libp2p mode: broadcast for as long as we're live, so the station's invite works for anyone
+  // holding it. Declared before the Freenet broadcaster, which hands that invite out.
+  useEffect(() => {
+    if (!isBroadcasting || !activeBroadcastStream || !usingLibp2p()) return;
+    libp2p.onRadioListener = (ticket, session) => {
+      const update = () =>
+        setLibp2pPeers((prev) => [...prev.filter((p) => p.id !== ticket), { id: ticket, state: session.connectionState }]);
+      session.addEventListener('connectionstatechange', update);
+      update();
+    };
+    const released = libp2p.acquireBroadcast(activeBroadcastStream);
+    released.catch((err) => setFreenetError(`libp2p broadcast failed: ${err instanceof Error ? err.message : String(err)}`));
+    return () => {
+      libp2p.onRadioListener = null;
+      void released.then((release) => release(), () => {});
+      setLibp2pPeers([]);
+    };
+  }, [isBroadcasting, activeBroadcastStream]);
 
   // Automatically start/stop Freenet broadcaster when isBroadcasting + activeBroadcastStream are ready
   useEffect(() => {
@@ -986,9 +1010,9 @@ export const RadioView: FC<RadioViewProps> = ({
                 <p className="mt-3 text-xs text-rose-400 font-mono">{freenetError}</p>
               )}
 
-              {freenetPeers.length > 0 && (
+              {peers.length > 0 && (
                 <div className="mt-3 pt-3 border-t border-neutral-800/80 space-y-1">
-                  {freenetPeers.map((p, i) => (
+                  {peers.map((p, i) => (
                     <div key={p.id} className="flex items-center justify-between text-[11px] font-mono text-neutral-400">
                       <span>Listener #{i + 1}</span>
                       <span
@@ -1063,7 +1087,7 @@ export const RadioView: FC<RadioViewProps> = ({
                           </div>
                           ) : (
                             <p className="text-[11px] font-mono text-neutral-400">
-                              libp2p invite: listeners connect on their own, no answer code needed.
+                              libp2p station invite: anyone with it can tune in, no answer code needed. Listeners show up above.
                             </p>
                           )}
                         </div>

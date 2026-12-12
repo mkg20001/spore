@@ -55,7 +55,7 @@ Traditional P2P clients either rely on centralized indexing servers (like origin
 - **Radica Live Cards**: Compatible with `spore:radio:<roomId>` links in Radica.
 - **Open links in Spore**: Spore registers the `spore:` link type, so clicking **Tune In on Spore** in Radica (or any `spore:radio:<roomId>` link) opens Spore on the Radio → Listen tab with the link filled in. A running Spore gets the link instead of a second copy starting.
 - **Manual WebRTC Fallback**: Optional collapsed fallback for LAN/direct SDP exchange without a Freenet node.
-- **Browser Listener**: `listen/` is a standalone web page that tunes in to a libp2p-mode broadcast without installing Spore. It runs a libp2p-rtc node in the page (the published [`@libp2p-rtc/web`](https://free-network.github.io/libp2p-rtc/sdk/) SDK) and decodes Opus with WebCodecs. Paste an `lp2p:` invite (Broadcast → Advanced → Generate Invite Code), or link to it as `…/listen/#lp2p:…`. `npm run dev:listen` serves it on port 1620; `npm run build:listen` builds a static site into `dist-listen/`.
+- **Browser Listener**: `listen/` is a standalone web page that tunes in to a libp2p-mode broadcast without installing Spore. It runs a libp2p-rtc node in the page (the published [`@libp2p-rtc/web`](https://free-network.github.io/libp2p-rtc/sdk/) SDK) and decodes Opus with WebCodecs. Paste the station's `lp2p:` invite (Broadcast → Advanced → Generate Invite Code: one code for any number of listeners), or link to it as `…/listen/#lp2p:…`. `npm run dev:listen` serves it on port 1620; `npm run build:listen` builds a static site into `dist-listen/`.
 
 ### 6. 🎵 Integrated Hi-Fi Audio Player
 - Docked bottom bar with waveform scrubbing, time remaining, volume control, and codec badge (`FLAC 24-bit`, `MP3 320k`).
