@@ -143,6 +143,22 @@ export class RtcNode extends EventTarget {
     return this.request('open', { peer, protocol, hint }, ({ ch }: { ch: number }) => this.channel(ch, peer, protocol));
   }
 
+  /** Publishes a live stream through a relay, which copies it to every subscriber: the channel
+   * is send-only, `ticket` (`rts1.…`) is what subscribers need. The channel's `ticket` event
+   * (detail: the new ticket) says when it moved relays. */
+  publish(): Promise<{ channel: RtcChannel; ticket: string }> {
+    return this.request('publish', {}, ({ ch, ticket }: { ch: number; ticket: string }) => ({
+      channel: this.channel(ch, this.peerId, 'replicate'),
+      ticket,
+    }));
+  }
+
+  /** Listens to a published stream: a receive-only channel, with `gap` events (detail: frames
+   * lost) besides `message`, `eof` and `closed`. */
+  subscribe(ticket: string): Promise<RtcChannel> {
+    return this.request('subscribe', { ticket }, ({ ch }: { ch: number }) => this.channel(ch, '', 'replicate'));
+  }
+
   status<T>(): Promise<T> {
     return this.request<T>('status');
   }
@@ -195,6 +211,12 @@ export class RtcNode extends EventTarget {
       case 'closed':
         this.channels.delete(msg.ch);
         channel?._closed(msg.error);
+        break;
+      case 'ticket':
+        channel?.dispatchEvent(new CustomEvent('ticket', { detail: msg.ticket }));
+        break;
+      case 'gap':
+        channel?.dispatchEvent(new CustomEvent('gap', { detail: msg.lost }));
         break;
       case 'hint':
         // Only the regular identity's hint changes; an onion-only one's address is fixed.

@@ -143,7 +143,7 @@ Spore separates **Catalog Discovery** from **Data Transfer** to maintain high sp
 #### Mode C: libp2p (opt-in, `src/lib/libp2p.ts` + `src-tauri/src/libp2p_link.rs`)
 - Built on [libp2p-rtc](https://github.com/free-network/libp2p-rtc): direct connections, NAT hole punching, relays metered by signed byte receipts (repayable with proof-of-work), and a Tor fallback with an onion-only privacy mode.
 - **Discovery**: each peer's directory entry (`PeerInfo.libp2p` in `p2p-contract`) carries its libp2p PeerId and addresses; peers dial each other directly, with no offer/answer round trip. Peers without libp2p info are reached over WebRTC.
-- **Radio**: invites are `lp2p:<PeerId+addrs>` and need no answer code; audio is Opus over a libp2p channel.
+- **Radio**: invites are `lp2p:<PeerId+addrs>` and need no answer code; audio is Opus, published once through a relay that copies it to every listener (a libp2p-rtc replicator stream, whose ticket the invite carries), with a channel from each listener to the broadcaster as the fallback.
 
 ### 4.2.1 Contract upgrades (signed pointer)
 - A Freenet contract key is `BLAKE3(code_hash ‖ params)`, so changing `p2p-contract` re-keys the directory. Clients find the current build through an author-signed **pointer contract** (freenet-core#5194; wire format from freenet-migrate's `contracts/pointer-contract`, reimplemented, not linked): `src/lib/contractPointer.ts` resolves it, `src-tauri/src/contract_pointer.rs` verifies records, and an anti-rollback floor (seeded with the bundled build) stops peers from serving an older one.
