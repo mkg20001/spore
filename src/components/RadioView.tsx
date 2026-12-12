@@ -26,6 +26,7 @@ import { StationHeader } from './StationHeader';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { newAudioContext, startPcmPlayback, usingLibp2p } from '../lib/rtc';
 import { libp2p } from '../lib/libp2p';
+import { shortPeer } from '../lib/libp2pRadio';
 import { createRadioOffer, completeRadioOffer, inviteNeedsAnswer } from '../lib/webrtcSignal';
 import {
   FreenetRadioBroadcaster,
@@ -54,6 +55,14 @@ interface RadioViewProps {
 }
 
 type BroadcastSourceMode = 'playlist' | 'mic' | 'system' | 'url';
+
+/** A libp2p listener: their PeerId, and whether the relay or we send them the audio. */
+interface Libp2pPeerInfo {
+  id: string;
+  state: RTCPeerConnectionState;
+  peer: string | null;
+  relayed: boolean;
+}
 
 interface ListenerConnection {
   id: string;
@@ -161,8 +170,8 @@ export const RadioView: FC<RadioViewProps> = ({
   const broadcasterRef = useRef<FreenetRadioBroadcaster | null>(null);
   const [freenetPeers, setFreenetPeers] = useState<ListenerPeerInfo[]>([]);
   // libp2p listeners, however they got the station's invite (Freenet, or a shared code).
-  const [libp2pPeers, setLibp2pPeers] = useState<ListenerPeerInfo[]>([]);
-  const peers = [...freenetPeers, ...libp2pPeers];
+  const [libp2pPeers, setLibp2pPeers] = useState<Libp2pPeerInfo[]>([]);
+  const peers: (ListenerPeerInfo & Partial<Libp2pPeerInfo>)[] = [...freenetPeers, ...libp2pPeers];
   const [freenetStatus, setFreenetStatus] = useState<string | null>(null);
   const [freenetError, setFreenetError] = useState<string | null>(null);
 
@@ -439,8 +448,10 @@ export const RadioView: FC<RadioViewProps> = ({
   useEffect(() => {
     if (!isBroadcasting || !activeBroadcastStream || !usingLibp2p()) return;
     libp2p.onRadioListener = (ticket, session) => {
-      const update = () =>
-        setLibp2pPeers((prev) => [...prev.filter((p) => p.id !== ticket), { id: ticket, state: session.connectionState }]);
+      const update = () => {
+        const info = { id: ticket, state: session.connectionState, peer: session.peer, relayed: session.relayed };
+        setLibp2pPeers((prev) => (prev.some((p) => p.id === ticket) ? prev.map((p) => (p.id === ticket ? info : p)) : [...prev, info]));
+      };
       session.addEventListener('connectionstatechange', update);
       update();
     };
@@ -1014,7 +1025,14 @@ export const RadioView: FC<RadioViewProps> = ({
                 <div className="mt-3 pt-3 border-t border-neutral-800/80 space-y-1">
                   {peers.map((p, i) => (
                     <div key={p.id} className="flex items-center justify-between text-[11px] font-mono text-neutral-400">
-                      <span>Listener #{i + 1}</span>
+                      {p.peer !== undefined ? (
+                        <span title={p.peer ?? undefined}>
+                          {p.peer ? shortPeer(p.peer) : `Listener #${i + 1}`}{' '}
+                          <span className="text-neutral-500">{p.relayed ? 'via relay' : 'direct'}</span>
+                        </span>
+                      ) : (
+                        <span>Listener #{i + 1}</span>
+                      )}
                       <span
                         className={
                           p.state === 'connected'

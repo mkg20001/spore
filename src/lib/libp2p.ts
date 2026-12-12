@@ -131,6 +131,8 @@ const radioStats = new WeakMap<RtcChannel, { sent: number; dropped: number }>();
 export class Libp2pRadioSession extends EventTarget {
   /** The libp2p PeerId on the other end, once a channel is up. */
   peer: string | null = null;
+  /** Broadcaster side: whether the listener gets the audio from the relay, not from us. */
+  relayed = false;
   constructor(
     private readonly onClose: () => void,
     public connectionState: RTCPeerConnectionState = 'connected'
@@ -390,7 +392,9 @@ class Libp2pLink {
         radioStats.set(channel, stats);
         const relayed = mode === 'stream';
         (relayed ? broadcast.presence : broadcast.listeners).add(channel);
-        session.setState('connected');
+        session.relayed = relayed;
+        session.connectionState = 'connected';
+        session.dispatchEvent(new Event('connectionstatechange')); // even if connected: the route may have changed
         const listening = broadcast.listeners.size + broadcast.presence.size;
         console.info(`[libp2p] radio: ${channel.peer} tuned in${relayed ? ' through the relay' : ''} (${listening} listening)`);
         const current = () => listener.channel === channel;

@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { Disc3, Headphones, Play, Square } from 'lucide-react';
 import { StationHeader } from '../components/StationHeader';
-import { isLibp2pInvite } from '../lib/libp2pRadio';
+import { isLibp2pInvite, shortPeer } from '../lib/libp2pRadio';
 import { ConnState, opusUnsupported, Route, startNode, tuneIn } from './radio';
 
 const formatSeconds = (secs: number) => {
@@ -9,7 +9,6 @@ const formatSeconds = (secs: number) => {
   return `${m}:${String(secs % 60).padStart(2, '0')}`;
 };
 
-const shortPeer = (peer: string) => (peer.length > 16 ? `${peer.slice(0, 8)}…${peer.slice(-6)}` : peer);
 
 /** The invite in the page's #fragment, so a link can carry it: listen/#lp2p:… */
 const inviteFromHash = () => decodeURIComponent(location.hash.slice(1));

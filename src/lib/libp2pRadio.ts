@@ -40,3 +40,6 @@ export function decodeLibp2pInvite(code: string): { peer: string; hint?: string;
     stream: parsed.stream as string | undefined,
   };
 }
+
+/** A PeerId short enough for the UI: 12D3KooW…abc123. */
+export const shortPeer = (peer: string): string => (peer.length > 16 ? `${peer.slice(0, 8)}…${peer.slice(-6)}` : peer);
