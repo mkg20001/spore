@@ -6,7 +6,8 @@
 // shortcut: STUN-only (stun.l.google.com), no TURN relay, so a connection between two peers both behind
 // symmetric NAT can fail to establish. Upgrade: add a TURN server to RTC_CONFIG when that happens often.
 import { createPeerConnection, usingLibp2p } from "./rtc";
-import { decodeLibp2pInvite, encodeLibp2pInvite, isLibp2pInvite, libp2p, Libp2pRadioSession } from "./libp2p";
+import { libp2p } from "./libp2p";
+import { decodeLibp2pInvite, isLibp2pInvite } from "./libp2pRadio";
 
 // In libp2p mode an invite is "lp2p:" + the broadcaster's PeerId and addresses: listeners dial it
 // directly, so there's no answer code. Any lp2p: invite is joined over libp2p, whatever the backend.
@@ -44,15 +45,11 @@ function waitIceGatheringComplete(pc: RTCPeerConnection): Promise<void> {
   });
 }
 
-/** Broadcaster side: start one connection for one listener, offering `stream` (see captureBroadcastStream). */
-export async function createRadioOffer(stream: MediaStream): Promise<{ pc: RTCPeerConnection; inviteCode: string }> {
-  if (usingLibp2p()) {
-    const release = await libp2p.acquireBroadcast(stream);
-    const { session, ticket } = libp2p.inviteListener(release);
-    const { peerId } = await libp2p.start();
-    const inviteCode = encodeLibp2pInvite(peerId, await libp2p.hint, ticket, libp2p.radioStream);
-    return { pc: session as unknown as RTCPeerConnection, inviteCode };
-  }
+/** Broadcaster side: start one connection for one listener, offering `stream` (see captureBroadcastStream).
+ *  In libp2p mode it's the station's invite instead, for any number of listeners, and no `pc`: they
+ *  show up through `libp2p.onRadioListener`, and the broadcast must be acquired already. */
+export async function createRadioOffer(stream: MediaStream): Promise<{ pc: RTCPeerConnection | null; inviteCode: string }> {
+  if (usingLibp2p()) return { pc: null, inviteCode: await libp2p.stationInvite() };
   const pc = createPeerConnection(RTC_CONFIG);
   for (const track of stream.getTracks()) pc.addTrack(track, stream);
   const offer = await pc.createOffer();
@@ -63,18 +60,19 @@ export async function createRadioOffer(stream: MediaStream): Promise<{ pc: RTCPe
 
 /** Broadcaster side: finish the handshake once the listener sends back their answer code. */
 export async function completeRadioOffer(pc: RTCPeerConnection, answerCode: string): Promise<void> {
-  if (pc instanceof Libp2pRadioSession) return; // libp2p listeners connect on their own
   await pc.setRemoteDescription(decodeSignal(answerCode));
 }
 
 /** Listener side: paste the broadcaster's invite code, get back an answer code to send them, and the
- *  incoming audio stream (resolves once the first track arrives). */
+ *  incoming audio stream (resolves once the first track arrives). A libp2p invite needs no answer:
+ *  we tune in with `ticket`, a random one if not given (or the invite's, from an older Spore). */
 export async function joinRadioOffer(
-  inviteCode: string
+  inviteCode: string,
+  ticket: string = crypto.randomUUID()
 ): Promise<{ pc: RTCPeerConnection; answerCode: string; remoteStream: Promise<MediaStream> }> {
   if (isLibp2pInvite(inviteCode)) {
-    const { peer, hint, ticket, stream: streamTicket } = decodeLibp2pInvite(inviteCode);
-    const { session, stream } = await libp2p.listenRadio(peer, hint, ticket, streamTicket);
+    const invite = decodeLibp2pInvite(inviteCode);
+    const { session, stream } = await libp2p.listenRadio(invite.peer, invite.hint, invite.ticket ?? ticket, invite.stream);
     return { pc: session as unknown as RTCPeerConnection, answerCode: "", remoteStream: Promise.resolve(stream) };
   }
   const pc = createPeerConnection(RTC_CONFIG);

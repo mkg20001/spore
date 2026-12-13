@@ -17,6 +17,7 @@ import { blake3 } from "@noble/hashes/blake3.js";
 import radioWasmUrl from "../wasm/radio_contract.wasm?url";
 import { resolveFreenetWsUrl } from "./freenetP2p";
 import { completeRadioOffer, createRadioOffer, joinRadioOffer } from "./webrtcSignal";
+import { decodeLibp2pInvite, isLibp2pInvite } from "./libp2pRadio";
 
 export interface StationInfo {
   station_name: string;
@@ -178,6 +179,20 @@ export async function openFreenetSocket(
   );
 }
 
+/** The newest libp2p station invite in the room: one without a ticket, which any listener can use. */
+function sharedStationInvite(state: RadioRoomState): string | undefined {
+  return Object.values(state.signals ?? {})
+    .filter((sig) => {
+      if (!sig.offer || !isLibp2pInvite(sig.offer)) return false;
+      try {
+        return !decodeLibp2pInvite(sig.offer).ticket;
+      } catch {
+        return false;
+      }
+    })
+    .sort((a, b) => b.ts - a.ts)[0]?.offer;
+}
+
 export function closeApi(api: FreenetWsApi | null) {
   if (!api) return;
   try {
@@ -192,6 +207,8 @@ export class FreenetRadioBroadcaster {
   private key: ContractKey | null = null;
   private peers = new Map<string, { pc: RTCPeerConnection; answerApplied: boolean }>();
   private negotiating = new Set<string>();
+  /** Listeners sent the station's libp2p invite: they have no `pc` in `peers`. */
+  private invited = new Set<string>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private stopped = false;
   private lastStation: StationInfo | null = null;
@@ -219,20 +236,25 @@ export class FreenetRadioBroadcaster {
       const entries = Object.values(state.signals ?? {});
       for (const sig of entries) {
         // 1. New listener joined without an offer yet -> create WebRTC offer & push it
-        if (!sig.offer && !this.peers.has(sig.listener_id) && !this.negotiating.has(sig.listener_id)) {
+        if (!sig.offer && !this.peers.has(sig.listener_id) && !this.negotiating.has(sig.listener_id) && !this.invited.has(sig.listener_id)) {
           this.negotiating.add(sig.listener_id);
           void (async () => {
             try {
               const { pc, inviteCode } = await createRadioOffer(stream);
               if (this.stopped) {
-                pc.close();
+                pc?.close();
                 return;
               }
-              this.peers.set(sig.listener_id, { pc, answerApplied: false });
-              pc.addEventListener("connectionstatechange", () => {
+              // libp2p: the station's invite; the listener shows up through libp2p.onRadioListener.
+              if (pc) {
+                this.peers.set(sig.listener_id, { pc, answerApplied: false });
+                pc.addEventListener("connectionstatechange", () => {
+                  this.emitListeners(callbacks.onListenersChange);
+                });
                 this.emitListeners(callbacks.onListenersChange);
-              });
-              this.emitListeners(callbacks.onListenersChange);
+              } else {
+                this.invited.add(sig.listener_id);
+              }
 
               const delta: RadioRoomState = {
                 signals: {
@@ -362,6 +384,7 @@ export class FreenetRadioBroadcaster {
     }
     this.peers.clear();
     this.negotiating.clear();
+    this.invited.clear();
     closeApi(this.api);
     this.api = null;
     this.key = null;
@@ -393,6 +416,7 @@ export class FreenetRadioListener {
 
     const listenerId = `l-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`;
     let answered = false;
+    let sharedFailed = false;
     let joinedAt = Date.now();
 
     callbacks.onStatus("Connecting to Freenet node…");
@@ -405,12 +429,25 @@ export class FreenetRadioListener {
         callbacks.onStationUpdate(state.station);
       }
       const mySig = state.signals?.[listenerId];
-      if (mySig?.offer && !answered) {
+      // A libp2p station's invite, made for an earlier listener, works for us too: no waiting for one.
+      const offer = mySig?.offer ?? (state.station?.live && !sharedFailed ? sharedStationInvite(state) : undefined);
+      if (offer && !answered) {
         answered = true;
+        const shared = !mySig?.offer;
         callbacks.onStatus("Negotiating P2P audio…");
         void (async () => {
           try {
-            const { pc, answerCode, remoteStream } = await joinRadioOffer(mySig.offer!);
+            let joined: Awaited<ReturnType<typeof joinRadioOffer>>;
+            try {
+              joined = await joinRadioOffer(offer, listenerId);
+            } catch (e) {
+              if (!shared) throw e;
+              console.warn("[Spore Radio Freenet] the station's shared invite failed; waiting for our own:", e);
+              sharedFailed = true;
+              answered = false;
+              return;
+            }
+            const { pc, answerCode, remoteStream } = joined;
             if (this.stopped) {
               pc.close();
               return;
@@ -437,7 +474,7 @@ export class FreenetRadioListener {
                 [listenerId]: {
                   listener_id: listenerId,
                   joined_at: joinedAt,
-                  offer: mySig.offer,
+                  offer,
                   answer: answerCode,
                   ts: Date.now(),
                 },

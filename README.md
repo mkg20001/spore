@@ -50,11 +50,12 @@ Traditional P2P clients either rely on centralized indexing servers (like origin
 
 ### 5. 📻 Spore Radio FM (Live Audio Broadcast Station)
 - **1-Click Freenet Broadcast**: Click **Start Broadcast** to publish your station room to the local Freenet node (`127.0.0.1:7509`) via the `spore-radio-contract` WASM contract and automatically copy your `spore:radio:<roomId>` link.
-- **Zero-Copy-Paste Listener Flow**: Friends paste the `spore:radio:<roomId>` link into **Listen to a Friend's Radio** and click **Listen** — WebRTC SDP offer/answer negotiation happens automatically over Freenet, then audio streams peer-to-peer.
+- **Zero-Copy-Paste Listener Flow**: Friends paste the `spore:radio:<roomId>` link into **Radio FM → Listen** and click **Listen** — WebRTC SDP offer/answer negotiation happens automatically over Freenet, then audio streams peer-to-peer.
 - **Live Station & Track Updates**: Station metadata (`station_name`, `genre`, `dj_name`, `now_playing`, `live`) updates on Freenet as tracks change, and marks the room offline on stop.
 - **Radica Live Cards**: Compatible with `spore:radio:<roomId>` links in Radica.
-- **Open links in Spore**: Spore registers the `spore:` link type, so clicking **Tune In on Spore** in Radica (or any `spore:radio:<roomId>` link) opens Spore on the Radio tab with the link filled in. A running Spore gets the link instead of a second copy starting.
+- **Open links in Spore**: Spore registers the `spore:` link type, so clicking **Tune In on Spore** in Radica (or any `spore:radio:<roomId>` link) opens Spore on the Radio → Listen tab with the link filled in. A running Spore gets the link instead of a second copy starting.
 - **Manual WebRTC Fallback**: Optional collapsed fallback for LAN/direct SDP exchange without a Freenet node.
+- **Browser Listener**: `listen/` is a standalone web page that tunes in to a libp2p-mode broadcast without installing Spore. It runs a libp2p-rtc node in the page (the published [`@libp2p-rtc/web`](https://free-network.github.io/libp2p-rtc/sdk/) SDK) and decodes Opus with WebCodecs. Paste the station's `lp2p:` invite (Broadcast → Advanced → Generate Invite Code: one code for any number of listeners), or link to it as `…/listen/#lp2p:…`. `npm run dev:listen` serves it on port 1620; `npm run build:listen` builds a static site into `dist-listen/`.
 
 ### 6. 🎵 Integrated Hi-Fi Audio Player
 - Docked bottom bar with waveform scrubbing, time remaining, volume control, and codec badge (`FLAC 24-bit`, `MP3 320k`).

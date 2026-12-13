@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { Search, ArrowDownUp, HardDrive, Radio, Shield, Settings, MessageSquare } from 'lucide-react';
+import { Search, ArrowDownUp, HardDrive, Radio, Shield, Settings, MessageSquare, Headphones } from 'lucide-react';
 import { SettingsView } from './components/SettingsView';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrent, onOpenUrl } from '@tauri-apps/plugin-deep-link';
@@ -8,6 +8,8 @@ import { SearchView } from './components/SearchView';
 import { TransfersView } from './components/TransfersView';
 import { MySharesView } from './components/MySharesView';
 import { RadioView } from './components/RadioView';
+import { ListenView } from './components/ListenView';
+import { NetworkStatus } from './components/NetworkStatus';
 import { ChatView } from './components/ChatView';
 import { useChatAlerts } from './lib/useChatAlerts';
 import { AudioPlayerBar } from './components/AudioPlayerBar';
@@ -29,6 +31,8 @@ const LEGACY_SHARES_KEY = 'spore_shares_v1';
 export function App() {
   const [activeTab, setActiveTab] = useState<'search' | 'transfers' | 'shares' | 'radio' | 'chat' | 'settings'>('shares');
   const [lobbyListenLink, setLobbyListenLink] = useState<string>();
+  const [radioSubTab, setRadioSubTab] = useState<'broadcast' | 'listen'>('broadcast');
+  const [isRadioListening, setIsRadioListening] = useState(false);
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
 
   // spore:radio: links opened from outside (Radica's "Tune In on Spore", a browser): the launch URL, then later ones.
@@ -38,6 +42,7 @@ export function App() {
       if (!link) return;
       setLobbyListenLink(link);
       setActiveTab('radio');
+      setRadioSubTab('listen');
     };
     getCurrent().then(open).catch(() => {});
     const unlisten = onOpenUrl(open).catch(() => undefined);
@@ -480,6 +485,7 @@ export function App() {
                 LIVE
               </span>
             )}
+            {isRadioListening && <Headphones className="w-3.5 h-3.5 text-cyan-400" aria-label="Listening" />}
           </button>
 
           <button
@@ -516,10 +522,7 @@ export function App() {
 
         {/* Freenet Status & Identity */}
         <div className="flex items-center gap-4 text-xs font-mono">
-          <div className="flex items-center gap-1.5 text-neutral-400">
-            <Radio className="w-3 h-3 text-emerald-400 animate-pulse" />
-            <span className="text-[11px]">Freenet Node: <b className="text-emerald-400">127.0.0.1:7509</b></span>
-          </div>
+          <NetworkStatus />
           <div className="flex items-center gap-1 text-[11px] text-neutral-400 bg-neutral-950 px-2 py-1 rounded border border-neutral-800">
             <Shield className="w-3 h-3 text-cyan-400 shrink-0" />
             <span>@</span>
@@ -547,6 +550,7 @@ export function App() {
             onListen={(link) => {
               setLobbyListenLink(link);
               setActiveTab('radio');
+              setRadioSubTab('listen');
             }}
           />
         )}
@@ -605,24 +609,64 @@ export function App() {
           />
         )}
 
-        {/* Keep RadioView always mounted so switching tabs never interrupts WebRTC broadcast or listener */}
+        {/* Keep both radio views always mounted so switching tabs never interrupts a broadcast or listening */}
         <div className={activeTab === 'radio' ? 'flex-1 flex flex-col overflow-hidden' : 'hidden'}>
-          <RadioView
-            username={username}
-            shares={radioShares}
-            onPlayTrack={handlePlayTrack}
-            currentPlayingTrack={currentTrack}
-            isPlaying={isPlaying}
-            broadcastStream={broadcastStream}
-            onBroadcastingChange={setIsRadioLive}
-            broadcastQueue={radioQueue}
-            queueIndex={radioQueueIndex}
-            onSetBroadcastQueue={setRadioQueue}
-            onSetQueueIndex={setRadioQueueIndex}
-            sourceMode={radioSourceMode}
-            onSourceModeChange={setRadioSourceMode}
-            listenLink={lobbyListenLink}
-          />
+          <div className="shrink-0 px-4 bg-neutral-900 border-b border-neutral-800">
+            <div role="tablist" aria-label="Radio" className="max-w-6xl mx-auto flex gap-1 font-mono text-xs">
+              {(
+                [
+                  { id: 'broadcast', label: 'Broadcast', icon: Radio, active: isRadioLive, accent: 'rose' },
+                  { id: 'listen', label: 'Listen', icon: Headphones, active: isRadioListening, accent: 'cyan' },
+                ] as const
+              ).map(({ id, label, icon: Icon, active, accent }) => {
+                const selected = radioSubTab === id;
+                return (
+                  <button
+                    key={id}
+                    role="tab"
+                    aria-selected={selected}
+                    onClick={() => setRadioSubTab(id)}
+                    className={`px-3 py-2 -mb-px border-b-2 flex items-center gap-2 transition-colors cursor-pointer ${
+                      selected
+                        ? accent === 'rose'
+                          ? 'border-rose-500 text-rose-400 font-semibold'
+                          : 'border-cyan-500 text-cyan-400 font-semibold'
+                        : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    {label}
+                    {active && (
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full animate-pulse ${accent === 'rose' ? 'bg-rose-500' : 'bg-cyan-400'}`}
+                        aria-label={id === 'broadcast' ? 'on air' : 'listening'}
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <div role="tabpanel" className={radioSubTab === 'listen' ? 'flex-1 flex flex-col overflow-hidden' : 'hidden'}>
+            <ListenView listenLink={lobbyListenLink} onListeningChange={setIsRadioListening} />
+          </div>
+          <div role="tabpanel" className={radioSubTab === 'broadcast' ? 'flex-1 flex flex-col overflow-hidden' : 'hidden'}>
+            <RadioView
+              username={username}
+              shares={radioShares}
+              onPlayTrack={handlePlayTrack}
+              currentPlayingTrack={currentTrack}
+              isPlaying={isPlaying}
+              broadcastStream={broadcastStream}
+              onBroadcastingChange={setIsRadioLive}
+              broadcastQueue={radioQueue}
+              queueIndex={radioQueueIndex}
+              onSetBroadcastQueue={setRadioQueue}
+              onSetQueueIndex={setRadioQueueIndex}
+              sourceMode={radioSourceMode}
+              onSourceModeChange={setRadioSourceMode}
+            />
+          </div>
         </div>
       </main>
 

@@ -14,23 +14,23 @@ import {
   Layers,
   Activity,
   Trash2,
-  Sliders,
-  Headphones,
   RefreshCw,
   Mic,
   MonitorSpeaker,
   Link2,
+  TriangleAlert,
 } from 'lucide-react';
 import { Track } from '../types';
 import { lobby } from '../lib/freenetLobby';
+import { StationHeader } from './StationHeader';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
-import { startPcmPlayback } from '../lib/rtc';
-import { createRadioOffer, completeRadioOffer, joinRadioOffer, inviteNeedsAnswer } from '../lib/webrtcSignal';
+import { newAudioContext, startPcmPlayback, usingLibp2p } from '../lib/rtc';
+import { libp2p } from '../lib/libp2p';
+import { shortPeer } from '../lib/libp2pRadio';
+import { createRadioOffer, completeRadioOffer, inviteNeedsAnswer } from '../lib/webrtcSignal';
 import {
   FreenetRadioBroadcaster,
-  FreenetRadioListener,
   ListenerPeerInfo,
-  StationInfo,
   getOrCreateLocalRoomId,
   regenerateLocalRoomId,
 } from '../lib/freenetRadio';
@@ -52,16 +52,61 @@ interface RadioViewProps {
   onSetQueueIndex: Dispatch<SetStateAction<number>>;
   sourceMode: BroadcastSourceMode;
   onSourceModeChange: (mode: BroadcastSourceMode) => void;
-  /** A `spore:radio:` link picked in the lobby; prefills the Listen box. */
-  listenLink?: string;
 }
 
 type BroadcastSourceMode = 'playlist' | 'mic' | 'system' | 'url';
+
+/** A libp2p listener: their PeerId, and whether the relay or we send them the audio. */
+interface Libp2pPeerInfo {
+  id: string;
+  state: RTCPeerConnectionState;
+  peer: string;
+  relayed: boolean;
+}
 
 interface ListenerConnection {
   id: string;
   pc: RTCPeerConnection;
   state: RTCPeerConnectionState;
+}
+
+const SILENCE_AFTER_MS = 3000;
+
+/**
+ * True once `stream` has had a peak level of exactly 0 for SILENCE_AFTER_MS while `active`, i.e.
+ * only silence goes out (nothing playing, a CORS-tainted URL, a source that stopped delivering).
+ */
+function useSilentStream(stream: MediaStream | null, active: boolean): boolean {
+  const [silent, setSilent] = useState(false);
+  useEffect(() => {
+    setSilent(false);
+    if (!active || !stream) return;
+    if (stream.getAudioTracks().length === 0) {
+      setSilent(true);
+      return;
+    }
+    const ctx = newAudioContext();
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    ctx.createMediaStreamSource(stream).connect(analyser);
+    const samples = new Float32Array(analyser.fftSize);
+    let lastSound = performance.now();
+    const timer = setInterval(() => {
+      // A context that isn't running reads zeros without the stream being silent: don't warn then.
+      if (ctx.state === 'running') {
+        analyser.getFloatTimeDomainData(samples);
+        if (samples.some((x) => x !== 0)) lastSound = performance.now();
+      } else {
+        lastSound = performance.now();
+      }
+      setSilent(performance.now() - lastSound >= SILENCE_AFTER_MS);
+    }, 250);
+    return () => {
+      clearInterval(timer);
+      void ctx.close().catch(() => {});
+    };
+  }, [stream, active]);
+  return silent;
 }
 
 export const RadioView: FC<RadioViewProps> = ({
@@ -78,14 +123,22 @@ export const RadioView: FC<RadioViewProps> = ({
   onSetQueueIndex,
   sourceMode,
   onSourceModeChange,
-  listenLink,
 }) => {
   // Station configuration
   const [stationName, setStationName] = useState(() => localStorage.getItem('spore_station_name') || 'Spore Sovereign FM');
   useEffect(() => localStorage.setItem('spore_station_name', stationName), [stationName]);
-  const [genre, setGenre] = useState('Electronic / Ambient / IDM');
-  const [djName, setDjName] = useState(username);
-  useEffect(() => setDjName(username), [username]);
+  const [genre, setGenre] = useState(() => localStorage.getItem('spore_station_genre') ?? 'Electronic / Ambient / IDM');
+  useEffect(() => localStorage.setItem('spore_station_genre', genre), [genre]);
+  // The DJ handle follows the username until the user sets one; clearing it follows again.
+  const [djName, setDjName] = useState(() => localStorage.getItem('spore_dj_name') ?? username);
+  useEffect(() => {
+    if (localStorage.getItem('spore_dj_name') === null) setDjName(username);
+  }, [username]);
+  const changeDjName = (name: string) => {
+    if (name) localStorage.setItem('spore_dj_name', name);
+    else localStorage.removeItem('spore_dj_name');
+    setDjName(name);
+  };
   const [roomId, setRoomId] = useState(() => getOrCreateLocalRoomId());
 
   // External audio source state
@@ -105,6 +158,7 @@ export const RadioView: FC<RadioViewProps> = ({
 
   // Radio operational state
   const [isBroadcasting, setIsBroadcasting] = useState(false);
+  const transmittingSilence = useSilentStream(activeBroadcastStream, isBroadcasting);
   const [uptimeSeconds, setUptimeSeconds] = useState(0);
   const [lastHeartbeatSecsAgo, setLastHeartbeatSecsAgo] = useState(0);
   const [ringSlot, setRingSlot] = useState(0);
@@ -115,29 +169,20 @@ export const RadioView: FC<RadioViewProps> = ({
   // --- Freenet P2P Broadcast (1-click automatic signaling) ---
   const broadcasterRef = useRef<FreenetRadioBroadcaster | null>(null);
   const [freenetPeers, setFreenetPeers] = useState<ListenerPeerInfo[]>([]);
+  // libp2p listeners, however they got the station's invite (Freenet, or a shared code).
+  const [libp2pPeers, setLibp2pPeers] = useState<Libp2pPeerInfo[]>([]);
+  const peers: (ListenerPeerInfo & Partial<Libp2pPeerInfo>)[] = [...freenetPeers, ...libp2pPeers];
   const [freenetStatus, setFreenetStatus] = useState<string | null>(null);
   const [freenetError, setFreenetError] = useState<string | null>(null);
 
-  // --- Freenet P2P Listener (paste link & listen) ---
-  const listenerRef = useRef<FreenetRadioListener | null>(null);
-  const [listenLinkInput, setListenLinkInput] = useState('');
-  useEffect(() => {
-    if (listenLink) setListenLinkInput(listenLink);
-  }, [listenLink]);
-  const [isListening, setIsListening] = useState(false);
-  const [listenStatus, setListenStatus] = useState<string | null>(null);
-  const [listenError, setListenError] = useState<string | null>(null);
-  const [listenConnState, setListenConnState] = useState<RTCPeerConnectionState | null>(null);
-  const [remoteStation, setRemoteStation] = useState<StationInfo | null>(null);
-
   // --- Manual WebRTC fallback (no Freenet) ---
   const [listenerConnections, setListenerConnections] = useState<ListenerConnection[]>([]);
-  const [pendingInvite, setPendingInvite] = useState<{ pc: RTCPeerConnection; code: string } | null>(null);
+  const [pendingInvite, setPendingInvite] = useState<{ pc: RTCPeerConnection | null; code: string } | null>(null);
   const [pendingAnswerInput, setPendingAnswerInput] = useState('');
   const [inviteCopied, setInviteCopied] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const listenersCount =
-    freenetPeers.filter((c) => c.state === 'connected').length +
+    peers.filter((c) => c.state === 'connected').length +
     listenerConnections.filter((c) => c.state === 'connected').length;
 
   const handleGenerateInvite = async () => {
@@ -148,20 +193,21 @@ export const RadioView: FC<RadioViewProps> = ({
     }
     try {
       const { pc, inviteCode } = await createRadioOffer(activeBroadcastStream);
+      setPendingInvite({ pc, code: inviteCode });
+      setPendingAnswerInput('');
+      if (!pc) return; // libp2p: the station's invite; listeners show up in libp2pPeers
       const id = `listener-${Date.now()}`;
       pc.addEventListener('connectionstatechange', () => {
         setListenerConnections((prev) => prev.map((c) => (c.id === id ? { ...c, state: pc.connectionState } : c)));
       });
       setListenerConnections((prev) => [...prev, { id, pc, state: pc.connectionState }]);
-      setPendingInvite({ pc, code: inviteCode });
-      setPendingAnswerInput('');
     } catch (err) {
       setInviteError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleCompleteInvite = async () => {
-    if (!pendingInvite || !pendingAnswerInput.trim()) return;
+    if (!pendingInvite?.pc || !pendingAnswerInput.trim()) return;
     try {
       await completeRadioOffer(pendingInvite.pc, pendingAnswerInput.trim());
       setPendingInvite(null);
@@ -176,81 +222,6 @@ export const RadioView: FC<RadioViewProps> = ({
     navigator.clipboard.writeText(pendingInvite.code);
     setInviteCopied(true);
     setTimeout(() => setInviteCopied(false), 2000);
-  };
-
-  // --- Listen to a friend's radio (manual fallback) ---
-  const [joinCodeInput, setJoinCodeInput] = useState('');
-  const [joinAnswerCode, setJoinAnswerCode] = useState<string | null>(null);
-  const [joinAnswerCopied, setJoinAnswerCopied] = useState(false);
-  const [joinState, setJoinState] = useState<RTCPeerConnectionState | null>(null);
-  const [joinError, setJoinError] = useState<string | null>(null);
-  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
-
-  const handleListenFreenet = async () => {
-    if (isListening) {
-      listenerRef.current?.leave();
-      listenerRef.current = null;
-      setIsListening(false);
-      setListenStatus(null);
-      setListenConnState(null);
-      setRemoteStation(null);
-      if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
-      return;
-    }
-    if (!listenLinkInput.trim()) return;
-    setListenError(null);
-    setListenStatus('Connecting…');
-    setIsListening(true);
-    const listener = new FreenetRadioListener();
-    listenerRef.current = listener;
-    try {
-      await listener.join(listenLinkInput.trim(), {
-        onStatus: setListenStatus,
-        onConnectionState: setListenConnState,
-        onStationUpdate: setRemoteStation,
-        onStream: (stream) => {
-          if (remoteAudioRef.current) {
-            remoteAudioRef.current.srcObject = stream;
-            void remoteAudioRef.current.play().catch(() => {});
-          }
-        },
-        onError: (err) => {
-          setListenError(err);
-          setListenStatus(null);
-          setIsListening(false);
-        },
-      });
-    } catch (err) {
-      setListenError(err instanceof Error ? err.message : String(err));
-      setListenStatus(null);
-      setIsListening(false);
-    }
-  };
-
-  const handleJoinRadio = async () => {
-    setJoinError(null);
-    if (!joinCodeInput.trim()) return;
-    try {
-      const { pc, answerCode, remoteStream } = await joinRadioOffer(joinCodeInput.trim());
-      pc.addEventListener('connectionstatechange', () => setJoinState(pc.connectionState));
-      setJoinState(pc.connectionState);
-      setJoinAnswerCode(answerCode);
-      remoteStream.then((stream) => {
-        if (remoteAudioRef.current) {
-          remoteAudioRef.current.srcObject = stream;
-          void remoteAudioRef.current.play().catch((e) => console.warn('[radio] play() failed:', e));
-        }
-      });
-    } catch (err) {
-      setJoinError(err instanceof Error ? err.message : 'That invite code looks invalid or expired.');
-    }
-  };
-
-  const handleCopyAnswerCode = () => {
-    if (!joinAnswerCode) return;
-    navigator.clipboard.writeText(joinAnswerCode);
-    setJoinAnswerCopied(true);
-    setTimeout(() => setJoinAnswerCopied(false), 2000);
   };
 
   // Broadcast timer & heartbeat simulator
@@ -472,6 +443,27 @@ export const RadioView: FC<RadioViewProps> = ({
     };
   }, []);
 
+  // libp2p mode: broadcast for as long as we're live, so the station's invite works for anyone
+  // holding it. Declared before the Freenet broadcaster, which hands that invite out.
+  useEffect(() => {
+    if (!isBroadcasting || !activeBroadcastStream || !usingLibp2p()) return;
+    libp2p.onRadioListener = (peer, session) => {
+      const update = () => {
+        const info = { id: peer, state: session.connectionState, peer, relayed: session.relayed };
+        setLibp2pPeers((prev) => (prev.some((p) => p.id === peer) ? prev.map((p) => (p.id === peer ? info : p)) : [...prev, info]));
+      };
+      session.addEventListener('connectionstatechange', update);
+      update();
+    };
+    const released = libp2p.acquireBroadcast(activeBroadcastStream);
+    released.catch((err) => setFreenetError(`libp2p broadcast failed: ${err instanceof Error ? err.message : String(err)}`));
+    return () => {
+      libp2p.onRadioListener = null;
+      void released.then((release) => release(), () => {});
+      setLibp2pPeers([]);
+    };
+  }, [isBroadcasting, activeBroadcastStream]);
+
   // Automatically start/stop Freenet broadcaster when isBroadcasting + activeBroadcastStream are ready
   useEffect(() => {
     if (!isBroadcasting || !activeBroadcastStream) return;
@@ -554,13 +546,6 @@ export const RadioView: FC<RadioViewProps> = ({
       publish('');
     };
   }, [isBroadcasting, listInLobby, radioPermalink, stationName, genre, djName]);
-
-  // Cleanup listener on unmount
-  useEffect(() => {
-    return () => {
-      listenerRef.current?.leave();
-    };
-  }, []);
 
   const handleToggleBroadcast = () => {
     if (isBroadcasting) {
@@ -649,105 +634,67 @@ export const RadioView: FC<RadioViewProps> = ({
 
   return (
     <div className="flex-1 flex flex-col bg-neutral-950 overflow-hidden font-sans">
-      {/* Radio Deck Control Header */}
-      <div className="bg-neutral-900 border-b border-neutral-800 p-4 shrink-0">
-        <div className="max-w-6xl mx-auto flex flex-col md:flex-row md:items-center justify-between gap-4">
-          {/* Station Identity & Status */}
-          <div className="flex items-center gap-4">
-            <div
-              className={`w-14 h-14 rounded-xl flex items-center justify-center border transition-all ${
-                isBroadcasting
-                  ? 'bg-rose-950/60 border-rose-500/80 shadow-[0_0_25px_rgba(244,63,94,0.35)]'
-                  : 'bg-neutral-800 border-neutral-700/80'
-              }`}
-            >
-              <Radio
-                className={`w-7 h-7 transition-colors ${
-                  isBroadcasting ? 'text-rose-400 animate-pulse' : 'text-neutral-400'
-                }`}
-              />
-            </div>
-
-            <div>
-              <div className="flex items-center gap-2.5">
-                <h2 className="text-lg font-bold text-neutral-100 font-mono tracking-tight">
-                  {stationName}
-                </h2>
-                {isBroadcasting ? (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-rose-500/20 text-rose-400 border border-rose-500/50 animate-pulse">
-                    <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
-                    ON AIR
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono font-semibold bg-neutral-800 text-neutral-400 border border-neutral-700">
-                    STANDBY
-                  </span>
-                )}
-                <button
-                  onClick={() => setIsEditingSettings(!isEditingSettings)}
-                  title="Station settings"
-                  className="p-1 rounded text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800 transition-colors"
-                >
-                  <Sliders className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              <div className="flex items-center gap-2 text-xs text-neutral-400 mt-1 font-mono">
-                <span>DJ: <b className="text-emerald-400">@{djName}</b></span>
-                <span className="text-neutral-600">•</span>
-                <span className="truncate max-w-[200px] text-neutral-300">{genre}</span>
-                <span className="text-neutral-600">•</span>
-                <span title={`Room ID: ${roomId}`}>Room: {roomId}</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Quick Stats & Main Broadcast Toggle */}
-          <div className="flex items-center gap-3">
-            {isBroadcasting && (
-              <div className="hidden sm:flex items-center gap-4 px-3.5 py-2 bg-neutral-950/80 border border-neutral-800 rounded-lg text-xs font-mono">
-                <div>
-                  <div className="text-neutral-500 text-[10px] uppercase">Live Uptime</div>
-                  <div className="font-semibold text-neutral-200">{formatSeconds(uptimeSeconds)}</div>
-                </div>
-                <div className="w-px h-6 bg-neutral-800" />
-                <div>
-                  <div className="text-neutral-500 text-[10px] uppercase">Listeners</div>
-                  <div className="font-semibold text-emerald-400">👥 {listenersCount}</div>
-                </div>
-                <div className="w-px h-6 bg-neutral-800" />
-                <div>
-                  <div className="text-neutral-500 text-[10px] uppercase">Ring Slot</div>
-                  <div className="font-semibold text-amber-400 flex items-center gap-1">
-                    <Layers className="w-3 h-3" />
-                    Slot #{ringSlot}/3
-                  </div>
-                </div>
-              </div>
+      <StationHeader
+        icon={Radio}
+        active={isBroadcasting}
+        title={stationName}
+        badge={isBroadcasting ? 'ON AIR' : 'STANDBY'}
+        onSettings={() => setIsEditingSettings(!isEditingSettings)}
+        meta={[
+          <>DJ: <b className="text-emerald-400">@{djName}</b></>,
+          <span className="text-neutral-300">{genre}</span>,
+          <span title={`Room ID: ${roomId}`}>Room: {roomId}</span>,
+        ]}
+        stats={
+          isBroadcasting
+            ? [
+                { label: 'Live Uptime', value: <span className="text-neutral-200">{formatSeconds(uptimeSeconds)}</span> },
+                { label: 'Listeners', value: <span className="text-emerald-400">👥 {listenersCount}</span> },
+                {
+                  label: 'Ring Slot',
+                  value: (
+                    <span className="text-amber-400 flex items-center gap-1">
+                      <Layers className="w-3 h-3" />
+                      Slot #{ringSlot}/3
+                    </span>
+                  ),
+                },
+              ]
+            : []
+        }
+        action={
+          <button
+            onClick={handleToggleBroadcast}
+            className={`px-5 py-2.5 rounded-lg font-mono text-xs font-bold flex items-center gap-2 transition-all cursor-pointer shadow-lg ${
+              isBroadcasting
+                ? 'bg-rose-600 hover:bg-rose-500 text-white shadow-rose-900/30'
+                : 'bg-emerald-600 hover:bg-emerald-500 text-neutral-950 shadow-emerald-950/40'
+            }`}
+          >
+            {isBroadcasting ? (
+              <>
+                <Square className="w-4 h-4 fill-current" />
+                Stop Broadcast
+              </>
+            ) : (
+              <>
+                <Play className="w-4 h-4 fill-current" />
+                Start Broadcast
+              </>
             )}
-
-            <button
-              onClick={handleToggleBroadcast}
-              className={`px-5 py-2.5 rounded-lg font-mono text-xs font-bold flex items-center gap-2 transition-all cursor-pointer shadow-lg ${
-                isBroadcasting
-                  ? 'bg-rose-600 hover:bg-rose-500 text-white shadow-rose-900/30'
-                  : 'bg-emerald-600 hover:bg-emerald-500 text-neutral-950 shadow-emerald-950/40'
-              }`}
-            >
-              {isBroadcasting ? (
-                <>
-                  <Square className="w-4 h-4 fill-current" />
-                  Stop Broadcast
-                </>
-              ) : (
-                <>
-                  <Play className="w-4 h-4 fill-current" />
-                  Start Broadcast
-                </>
-              )}
-            </button>
+          </button>
+        }
+      >
+        {transmittingSilence && (
+          <div
+            role="alert"
+            className="max-w-6xl mx-auto mt-4 px-4 py-2.5 flex items-center gap-2 bg-amber-950/60 border border-amber-500/60 rounded-lg text-xs font-mono text-amber-300"
+          >
+            <TriangleAlert className="w-4 h-4 shrink-0" />
+            Only silence is being transmitted: the source's peak level is 0. Check that something is playing
+            and the audio source is connected.
           </div>
-        </div>
+        )}
 
         {/* Station Settings Inline Drawer */}
         {isEditingSettings && (
@@ -775,13 +722,13 @@ export const RadioView: FC<RadioViewProps> = ({
               <input
                 type="text"
                 value={djName}
-                onChange={(e) => setDjName(e.target.value)}
+                onChange={(e) => changeDjName(e.target.value)}
                 className="w-full bg-neutral-900 border border-neutral-700 rounded px-2.5 py-1.5 text-neutral-100 focus:outline-none focus:border-emerald-500"
               />
             </div>
           </div>
         )}
-      </div>
+      </StationHeader>
 
       {/* Main Radio Dashboard Content */}
       <div className="flex-1 overflow-y-auto p-4 md:p-6">
@@ -1074,11 +1021,18 @@ export const RadioView: FC<RadioViewProps> = ({
                 <p className="mt-3 text-xs text-rose-400 font-mono">{freenetError}</p>
               )}
 
-              {freenetPeers.length > 0 && (
+              {peers.length > 0 && (
                 <div className="mt-3 pt-3 border-t border-neutral-800/80 space-y-1">
-                  {freenetPeers.map((p, i) => (
+                  {peers.map((p, i) => (
                     <div key={p.id} className="flex items-center justify-between text-[11px] font-mono text-neutral-400">
-                      <span>Listener #{i + 1}</span>
+                      {p.peer !== undefined ? (
+                        <span title={p.peer}>
+                          {shortPeer(p.peer)}{' '}
+                          <span className="text-neutral-500">{p.relayed ? 'via relay' : 'direct'}</span>
+                        </span>
+                      ) : (
+                        <span>Listener #{i + 1}</span>
+                      )}
                       <span
                         className={
                           p.state === 'connected'
@@ -1096,84 +1050,10 @@ export const RadioView: FC<RadioViewProps> = ({
               )}
             </div>
 
-            {/* Listen to a Friend's Radio (1-click Freenet P2P) */}
-            <div className="bg-neutral-900/90 border border-neutral-800 rounded-xl p-5">
-              <h3 className="font-mono text-xs font-bold text-neutral-200 flex items-center gap-2 mb-2">
-                <Headphones className="w-4 h-4 text-cyan-400" />
-                Listen to a Friend's Radio
-              </h3>
-              <p className="text-xs text-neutral-400 leading-relaxed mb-3">
-                Paste the <code className="text-cyan-300">spore:radio:...</code> link a friend shared with you and click{' '}
-                <b className="text-neutral-200">Listen</b>.
-              </p>
-
-              <div className="space-y-3">
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={listenLinkInput}
-                    onChange={(e) => setListenLinkInput(e.target.value)}
-                    disabled={isListening}
-                    placeholder="spore:radio:sp-..."
-                    className="flex-1 bg-neutral-950 border border-neutral-800 rounded-lg px-3 py-2 font-mono text-xs text-neutral-100 focus:outline-none focus:border-cyan-500 disabled:opacity-60"
-                  />
-                  <button
-                    onClick={handleListenFreenet}
-                    disabled={!isListening && !listenLinkInput.trim()}
-                    className={`px-4 py-2 rounded-lg font-mono text-xs font-semibold shrink-0 cursor-pointer transition-colors ${
-                      isListening
-                        ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                        : 'bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-neutral-950'
-                    }`}
-                  >
-                    {isListening ? 'Stop' : 'Listen'}
-                  </button>
-                </div>
-
-                {(listenStatus || listenConnState) && (
-                  <div className="flex items-center justify-between text-[11px] font-mono">
-                    <span className="text-neutral-400">{listenStatus ?? 'Connection:'}</span>
-                    {listenConnState && (
-                      <span
-                        className={
-                          listenConnState === 'connected'
-                            ? 'text-emerald-400'
-                            : listenConnState === 'failed' || listenConnState === 'closed' || listenConnState === 'disconnected'
-                              ? 'text-rose-400'
-                              : 'text-amber-400'
-                        }
-                      >
-                        {listenConnState}
-                      </span>
-                    )}
-                  </div>
-                )}
-
-                {remoteStation && (
-                  <div className="p-3 rounded-lg bg-neutral-950 border border-neutral-800 text-xs font-mono space-y-1">
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-neutral-100">{remoteStation.station_name}</span>
-                      <span className={remoteStation.live ? 'text-rose-400' : 'text-neutral-500'}>
-                        {remoteStation.live ? '🔴 LIVE' : '⚪ OFFLINE'}
-                      </span>
-                    </div>
-                    <div className="text-neutral-400 text-[11px]">
-                      DJ: <span className="text-emerald-400">@{remoteStation.dj_name}</span> • {remoteStation.genre}
-                    </div>
-                    <div className="text-cyan-300 text-[11px] truncate">♪ {remoteStation.now_playing}</div>
-                  </div>
-                )}
-
-                {listenError && <p className="text-xs text-rose-400 font-mono">{listenError}</p>}
-
-                <audio ref={remoteAudioRef} autoPlay controls className="w-full mt-1" />
-              </div>
-            </div>
-
             {/* Optional Manual WebRTC Fallback (without Freenet) */}
             <details className="bg-neutral-900/50 border border-neutral-800/80 rounded-xl p-4 text-xs">
               <summary className="font-mono font-semibold text-neutral-400 hover:text-neutral-200 cursor-pointer select-none">
-                Advanced: Manual WebRTC Invite/Answer (without Freenet)
+                Advanced: Manual WebRTC Invite (without Freenet)
               </summary>
               <div className="mt-4 space-y-4">
                 <div>
@@ -1225,7 +1105,7 @@ export const RadioView: FC<RadioViewProps> = ({
                           </div>
                           ) : (
                             <p className="text-[11px] font-mono text-neutral-400">
-                              libp2p invite: listeners connect on their own, no answer code needed.
+                              libp2p station invite: anyone with it can tune in, no answer code needed. Listeners show up above.
                             </p>
                           )}
                         </div>
@@ -1234,48 +1114,6 @@ export const RadioView: FC<RadioViewProps> = ({
                   )}
                 </div>
 
-                <div className="pt-3 border-t border-neutral-800 space-y-2">
-                  <div className="font-mono text-[11px] font-bold text-neutral-300">Listener: Paste Invite Code</div>
-                  <div className="flex items-center gap-2">
-                    <textarea
-                      value={joinCodeInput}
-                      onChange={(e) => setJoinCodeInput(e.target.value)}
-                      placeholder="Paste invite code here…"
-                      rows={2}
-                      className="flex-1 bg-neutral-950 border border-neutral-800 rounded-lg px-3 py-2 font-mono text-[10px] text-neutral-100 resize-none focus:outline-none focus:border-cyan-500"
-                    />
-                    <button
-                      onClick={handleJoinRadio}
-                      disabled={!joinCodeInput.trim()}
-                      className="px-3 py-2 rounded-lg font-mono text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-neutral-950 shrink-0 cursor-pointer"
-                    >
-                      Join
-                    </button>
-                  </div>
-                  {joinError && <p className="text-xs text-rose-400 font-mono">{joinError}</p>}
-                  {joinAnswerCode && (
-                    <div className="flex items-center gap-2">
-                      <textarea
-                        readOnly
-                        value={joinAnswerCode}
-                        rows={2}
-                        className="flex-1 bg-neutral-950 border border-neutral-800 rounded-lg px-3 py-2 font-mono text-[10px] text-neutral-400 resize-none"
-                      />
-                      <button
-                        onClick={handleCopyAnswerCode}
-                        className="px-3 py-2 rounded-lg font-mono text-xs bg-neutral-800 hover:bg-neutral-700 text-neutral-100 border border-neutral-700 flex items-center gap-1.5 shrink-0 cursor-pointer"
-                      >
-                        {joinAnswerCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                        {joinAnswerCopied ? 'Copied' : 'Copy'}
-                      </button>
-                    </div>
-                  )}
-                  {joinState && (
-                    <div className="text-[11px] font-mono text-neutral-400">
-                      Manual WebRTC: <span className="text-neutral-200">{joinState}</span>
-                    </div>
-                  )}
-                </div>
               </div>
             </details>
           </div>

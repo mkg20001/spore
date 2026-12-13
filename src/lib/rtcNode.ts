@@ -215,6 +215,10 @@ export class RtcNode extends EventTarget {
       case 'ticket':
         channel?.dispatchEvent(new CustomEvent('ticket', { detail: msg.ticket }));
         break;
+      case 'subscribed':
+      case 'unsubscribed':
+        channel?.dispatchEvent(new CustomEvent(msg.ev, { detail: msg.peer }));
+        break;
       case 'gap':
         channel?.dispatchEvent(new CustomEvent('gap', { detail: msg.lost }));
         break;
@@ -233,7 +237,8 @@ export class RtcNode extends EventTarget {
 
 /**
  * One channel. Events: `message` (detail: Uint8Array), `eof`, `stalled`, `resumed`, `credit`,
- * `closed` (detail: null or {code, message}).
+ * `closed` (detail: null or {code, message}). A published stream's also: `ticket` (detail: the
+ * new ticket), `subscribed` and `unsubscribed` (detail: the subscriber's PeerId).
  */
 export class RtcChannel extends EventTarget {
   private queue: { bytes: Uint8Array; sent: () => void; failed: (err: Error) => void }[] = [];

@@ -7,6 +7,8 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
+    "dev:listen": "vite --config vite.listen.config.ts",
+    "build:listen": "tsc && vite build --config vite.listen.config.ts",
     "tauri": "tauri",
     "build:app": "npm run build && tauri build",
     "build:debug": "tauri build --debug",

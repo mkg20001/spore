@@ -1,0 +1,3 @@
+@import "../App.css";
+/* Vite's root here is listen/, so Tailwind would only scan that: scan the components too. */
+@source "../";
