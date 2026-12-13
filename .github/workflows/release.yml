@@ -85,6 +85,7 @@ jobs:
             ### Features
             - Sovereign P2P crate digging & music library sharing, with folder structure preserved
             - Lobby chat with unread badge and sound
+            - Radio Listen tab: listeners make their own tickets, one invite per station
             - Spore Radio FM broadcast station with 4-slot ring buffer (~240 KB max)
             - Multi-format tags reader and in-place ID3v2/Vorbis editor
             - Fast, clean, serverless desktop architecture
