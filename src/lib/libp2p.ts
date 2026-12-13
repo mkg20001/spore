@@ -12,6 +12,8 @@ import { encodeLibp2pInvite, RADIO_PROTOCOL } from './libp2pRadio';
 /** Spore's data channels. The opener's first message is the channel's label; after that every
  * message has a leading type byte (1 text, 0 binary), since channels don't tell them apart. */
 const P2P_PROTOCOL = '/spore/p2p/1';
+/** Relays the broadcast is uploaded to (each listener uses one, and moves to the other if it goes). */
+const RADIO_RELAYS = 2;
 /** How long starting a broadcast waits for a relay to take the stream. */
 const PUBLISH_WAIT_MS = 10_000;
 
@@ -260,7 +262,8 @@ class Libp2pLink {
       }
     });
     await node.register(P2P_PROTOCOL, (channel) => this.onIncoming(channel));
-    await node.register(RADIO_PROTOCOL, (channel) => this.onListener(channel));
+    // Live: a listener that's behind loses our oldest packets, not the newest, and hears of it.
+    await node.register(RADIO_PROTOCOL, (channel) => this.onListener(channel), { framing: 'live' });
     console.info(`[libp2p] rtc-node ${node.peerId} ready`);
     return { node, info: { peerId: node.peerId, hint: node.hint, warnings } };
   }
@@ -471,7 +474,7 @@ class Libp2pLink {
           // Without credit the relay is behind: drop the packet (live audio). The relay drops
           // the oldest ones for listeners who are.
           created.stream?.channel.send(packet);
-          // A listener without credit is behind: drop this packet for them.
+          // Live channels hand credit straight back; the node drops a slow listener's oldest packets.
           for (const listener of created.listeners) {
             const stats = radioStats.get(listener);
             if (stats) stats[listener.send(packet) ? 'sent' : 'dropped']++;
@@ -504,7 +507,9 @@ class Libp2pLink {
   /** Publishes the broadcast through a relay. Without one, listeners tune in directly. */
   private async publishStream(broadcast: Broadcast): Promise<void> {
     try {
-      const { channel, ticket } = await (await this.node()).publish();
+      // Two relays where there are: listeners switch to the other by themselves if one goes away.
+      // With one, it carries the stream alone and the node keeps looking for a second.
+      const { channel, ticket } = await (await this.node()).publish({ relays: RADIO_RELAYS });
       if (this.broadcast !== broadcast) return channel.close();
       const published = { channel, ticket };
       broadcast.stream = published;
@@ -568,8 +573,10 @@ class Libp2pLink {
         .then((frame) => this.player === player && pcm.push(new Int16Array(frame)))
         .catch((err) => console.error('[libp2p] dropping an undecodable radio packet:', err));
     };
-    const ended = () => {
-      console.info(`[libp2p] radio: ${peer}'s broadcast ended after ${packets} packets (${lost} lost on the relay)`);
+    const ended = (e?: Event) => {
+      const why = (e as CustomEvent<{ code: string } | null> | undefined)?.detail?.code;
+      const restarting = why === 'peer_restarting' ? ' (the broadcaster is restarting)' : '';
+      console.info(`[libp2p] radio: ${peer}'s broadcast ended after ${packets} packets (${lost} lost)${restarting}`);
       session.setState('disconnected');
     };
     const node = await this.node().catch((err) => {
@@ -585,6 +592,7 @@ class Libp2pLink {
       player.channel?.reset();
       player.channel = channel;
       channel.addEventListener('message', decode);
+      channel.addEventListener('gap', (e) => (lost += (e as CustomEvent<number>).detail));
       channel.addEventListener('stalled', () => session.setState('disconnected'));
       channel.addEventListener('resumed', () => session.setState('connected'));
       channel.addEventListener('eof', ended);

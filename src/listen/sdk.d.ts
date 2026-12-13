@@ -5,7 +5,8 @@ declare module 'https://free-network.github.io/libp2p-rtc/web/dist/index.js' {
     readonly code: string;
   }
 
-  /** Channel events: `message` (detail: Uint8Array), `eof`, `stalled`, `resumed`, `closed`. */
+  /** Channel events: `message` (detail: Uint8Array), `gap` (detail: messages the peer dropped:
+   * the broadcaster sends live), `eof`, `stalled`, `resumed`, `closed`. */
   export class RtcChannel extends EventTarget {
     readonly peer: string;
     closed: boolean;

@@ -12,7 +12,7 @@ export type Route = 'relay' | 'direct';
 export interface TuneInCallbacks {
   onState: (state: ConnState) => void;
   onRoute: (route: Route) => void;
-  /** Frames the relay lost for us, as they're reported. */
+  /** Frames lost on the way to us (on the relay, or dropped by the broadcaster), as they're reported. */
   onLost: (frames: number) => void;
 }
 
@@ -111,6 +111,7 @@ export async function tuneIn(inviteCode: string, cb: TuneInCallbacks): Promise<{
       cb.onRoute('direct');
       cb.onState('connected');
       ch.addEventListener('message', onPacket);
+      ch.addEventListener('gap', (e) => cb.onLost((e as CustomEvent<number>).detail));
       ch.addEventListener('stalled', () => cb.onState('disconnected'));
       ch.addEventListener('resumed', () => cb.onState('connected'));
       ch.addEventListener('eof', ended);

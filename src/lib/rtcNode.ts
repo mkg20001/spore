@@ -38,6 +38,11 @@ export interface Identity {
 
 type Hello = Record<'regular' | 'onion', { peerId: string; hint: string } | null>;
 
+/** How a channel's messages travel (PROTOCOL.md, "Model"): `messages` (default) waits for the
+ * peer; `live` never waits, the node dropping our oldest unsent messages while the peer is
+ * behind (it gets a `gap` event); `raw` is the stream's bytes as they are. */
+export type Framing = 'messages' | 'live' | 'raw';
+
 export class RtcNode extends EventTarget {
   private ws!: WebSocket;
   private nextId = 1;
@@ -131,30 +136,34 @@ export class RtcNode extends EventTarget {
     });
   }
 
-  /** Accepts channels peers open on `protocol`; `onChannel` gets each one. */
-  async register(protocol: string, onChannel: (channel: RtcChannel) => void): Promise<void> {
-    await this.request('register', { protocol });
+  /** Accepts channels peers open on `protocol`; `onChannel` gets each one. `framing` is how we
+   * send on them. */
+  async register(protocol: string, onChannel: (channel: RtcChannel) => void, { framing }: { framing?: Framing } = {}): Promise<void> {
+    await this.request('register', { protocol, framing });
     this.handlers.set(protocol, onChannel);
   }
 
   /** Opens a channel to `peer` (connecting first; `hint` speeds that up). */
-  async open(peer: string, protocol: string, { hint }: { hint?: string } = {}): Promise<RtcChannel> {
+  async open(peer: string, protocol: string, { hint, framing }: { hint?: string; framing?: Framing } = {}): Promise<RtcChannel> {
     // Registered on the reply itself: its credit event can follow before an `await` resumes.
-    return this.request('open', { peer, protocol, hint }, ({ ch }: { ch: number }) => this.channel(ch, peer, protocol));
+    return this.request('open', { peer, protocol, hint, framing }, ({ ch }: { ch: number }) => this.channel(ch, peer, protocol));
   }
 
   /** Publishes a live stream through a relay, which copies it to every subscriber: the channel
    * is send-only, `ticket` (`rts1.…`) is what subscribers need. The channel's `ticket` event
-   * (detail: the new ticket) says when it moved relays. */
-  publish(): Promise<{ channel: RtcChannel; ticket: string }> {
-    return this.request('publish', {}, ({ ch, ticket }: { ch: number; ticket: string }) => ({
+   * (detail: the new ticket) says when it moved relays. `relays`: how many we upload to (1 to 4;
+   * subscribers switch between them by themselves); `mirrors`: how many more relays copy it from
+   * those, for more listeners than one relay takes (64). */
+  publish({ relays, mirrors }: { relays?: number; mirrors?: number } = {}): Promise<{ channel: RtcChannel; ticket: string }> {
+    return this.request('publish', { relays, mirrors }, ({ ch, ticket }: { ch: number; ticket: string }) => ({
       channel: this.channel(ch, this.peerId, 'replicate'),
       ticket,
     }));
   }
 
   /** Listens to a published stream: a receive-only channel, with `gap` events (detail: frames
-   * lost) besides `message`, `eof` and `closed`. */
+   * lost) and `header` events (detail: the publisher's header, if it set one) besides `message`,
+   * `eof` and `closed`. */
   subscribe(ticket: string): Promise<RtcChannel> {
     return this.request('subscribe', { ticket }, ({ ch }: { ch: number }) => this.channel(ch, '', 'replicate'));
   }
@@ -222,6 +231,10 @@ export class RtcNode extends EventTarget {
       case 'gap':
         channel?.dispatchEvent(new CustomEvent('gap', { detail: msg.lost }));
         break;
+      case 'header':
+        // The next binary frame on the channel is the header.
+        channel?._headerNext();
+        break;
       case 'hint':
         // Only the regular identity's hint changes; an onion-only one's address is fixed.
         if (msg.as !== 'regular') break;
@@ -236,12 +249,15 @@ export class RtcNode extends EventTarget {
 }
 
 /**
- * One channel. Events: `message` (detail: Uint8Array), `eof`, `stalled`, `resumed`, `credit`,
- * `closed` (detail: null or {code, message}). A published stream's also: `ticket` (detail: the
- * new ticket), `subscribed` and `unsubscribed` (detail: the subscriber's PeerId).
+ * One channel. Events: `message` (detail: Uint8Array), `gap` (detail: messages the peer dropped,
+ * on its `live` channels and relayed streams), `eof`, `stalled`, `resumed`, `credit`, `closed`
+ * (detail: null or {code, message}; `peer_restarting` and `peer_shutdown` say the peer's node
+ * stopped). A published stream's also: `ticket` (detail: the new ticket), `subscribed` and
+ * `unsubscribed` (detail: the subscriber's PeerId); a subscription's `header`.
  */
 export class RtcChannel extends EventTarget {
   private queue: { bytes: Uint8Array; sent: () => void; failed: (err: Error) => void }[] = [];
+  private header = false;
   credit = 0;
   closed = false;
 
@@ -310,8 +326,14 @@ export class RtcChannel extends EventTarget {
     this.dispatchEvent(new Event('credit'));
   }
 
+  _headerNext() {
+    this.header = true;
+  }
+
   _message(bytes: Uint8Array) {
-    this.dispatchEvent(new CustomEvent('message', { detail: bytes }));
+    const kind = this.header ? 'header' : 'message';
+    this.header = false;
+    this.dispatchEvent(new CustomEvent(kind, { detail: bytes }));
   }
 
   _closed(error: ChannelError | null) {
