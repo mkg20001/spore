@@ -260,7 +260,8 @@ class Libp2pLink {
       }
     });
     await node.register(P2P_PROTOCOL, (channel) => this.onIncoming(channel));
-    await node.register(RADIO_PROTOCOL, (channel) => this.onListener(channel));
+    // Live: a listener that's behind loses our oldest packets, not the newest, and hears of it.
+    await node.register(RADIO_PROTOCOL, (channel) => this.onListener(channel), { framing: 'live' });
     console.info(`[libp2p] rtc-node ${node.peerId} ready`);
     return { node, info: { peerId: node.peerId, hint: node.hint, warnings } };
   }
@@ -471,7 +472,7 @@ class Libp2pLink {
           // Without credit the relay is behind: drop the packet (live audio). The relay drops
           // the oldest ones for listeners who are.
           created.stream?.channel.send(packet);
-          // A listener without credit is behind: drop this packet for them.
+          // Live channels hand credit straight back; the node drops a slow listener's oldest packets.
           for (const listener of created.listeners) {
             const stats = radioStats.get(listener);
             if (stats) stats[listener.send(packet) ? 'sent' : 'dropped']++;
@@ -568,8 +569,10 @@ class Libp2pLink {
         .then((frame) => this.player === player && pcm.push(new Int16Array(frame)))
         .catch((err) => console.error('[libp2p] dropping an undecodable radio packet:', err));
     };
-    const ended = () => {
-      console.info(`[libp2p] radio: ${peer}'s broadcast ended after ${packets} packets (${lost} lost on the relay)`);
+    const ended = (e?: Event) => {
+      const why = (e as CustomEvent<{ code: string } | null> | undefined)?.detail?.code;
+      const restarting = why === 'peer_restarting' ? ' (the broadcaster is restarting)' : '';
+      console.info(`[libp2p] radio: ${peer}'s broadcast ended after ${packets} packets (${lost} lost)${restarting}`);
       session.setState('disconnected');
     };
     const node = await this.node().catch((err) => {
@@ -585,6 +588,7 @@ class Libp2pLink {
       player.channel?.reset();
       player.channel = channel;
       channel.addEventListener('message', decode);
+      channel.addEventListener('gap', (e) => (lost += (e as CustomEvent<number>).detail));
       channel.addEventListener('stalled', () => session.setState('disconnected'));
       channel.addEventListener('resumed', () => session.setState('connected'));
       channel.addEventListener('eof', ended);
