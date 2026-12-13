@@ -151,10 +151,11 @@ export class RtcNode extends EventTarget {
 
   /** Publishes a live stream through a relay, which copies it to every subscriber: the channel
    * is send-only, `ticket` (`rts1.…`) is what subscribers need. The channel's `ticket` event
-   * (detail: the new ticket) says when it moved relays. `mirrors`: how many more relays copy it
-   * from that one, for more listeners than one relay takes (64). */
-  publish({ mirrors }: { mirrors?: number } = {}): Promise<{ channel: RtcChannel; ticket: string }> {
-    return this.request('publish', { mirrors }, ({ ch, ticket }: { ch: number; ticket: string }) => ({
+   * (detail: the new ticket) says when it moved relays. `relays`: how many we upload to (1 to 4;
+   * subscribers switch between them by themselves); `mirrors`: how many more relays copy it from
+   * those, for more listeners than one relay takes (64). */
+  publish({ relays, mirrors }: { relays?: number; mirrors?: number } = {}): Promise<{ channel: RtcChannel; ticket: string }> {
+    return this.request('publish', { relays, mirrors }, ({ ch, ticket }: { ch: number; ticket: string }) => ({
       channel: this.channel(ch, this.peerId, 'replicate'),
       ticket,
     }));
