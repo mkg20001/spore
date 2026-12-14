@@ -13,6 +13,56 @@
 
 ---
 
+## 🏁 Quick Start (no build needed)
+
+Two pieces: a **Freenet node** running on your computer, and the **Spore app**. Spore talks to the node at `127.0.0.1:7509`.
+
+### 1. Install and start the Freenet node
+
+**Linux / macOS** (terminal):
+
+```bash
+curl -fsSL https://freenet.org/install.sh | sh
+```
+
+**Windows** (PowerShell):
+
+```powershell
+irm https://freenet.org/install.ps1 | iex
+```
+
+The installer puts `freenet` in your user folder and offers to run it as a service, so it starts with the computer and updates itself. Say yes. If you skipped the service, start the node by hand and leave the terminal open:
+
+```bash
+freenet network
+```
+
+Check it is up: open <http://127.0.0.1:7509/> in a browser, you should see the Freenet dashboard. Installer details and other options: [freenet.org](https://freenet.org/).
+
+### 2. Download Spore
+
+Grab the file for your system from the [Releases page](https://github.com/scobru/spore/releases) (pick the newest release that has files attached):
+
+| System | File |
+|---|---|
+| Windows x64 | `Spore_<version>_x64-setup.exe` (or `.msi`) |
+| macOS Apple Silicon | `Spore_<version>_aarch64.dmg` |
+| Linux x64 | `Spore_<version>_amd64.AppImage`, `.deb` (Debian/Ubuntu) or `.rpm` (Fedora) |
+
+- **Windows**: run the installer. If SmartScreen warns about an unknown publisher, click *More info → Run anyway*.
+- **macOS**: open the `.dmg` and drag Spore to Applications. The app is not notarized: if macOS says it is damaged or cannot be opened, run `xattr -dr com.apple.quarantine /Applications/Spore.app` once.
+- **Linux**: `chmod +x Spore_*.AppImage && ./Spore_*.AppImage`, or `sudo apt install ./Spore_*_amd64.deb`.
+
+### 3. First run
+
+1. Start the Freenet node first, then Spore. The network indicator in the app shows whether the node is reachable.
+2. **My Shares**: add the music folders you want to share.
+3. **Search** to dig through other peers' libraries, **Radio FM** to broadcast or listen, **Chat** for the lobby.
+
+No Freenet node? Spore still works peer to peer through `lp2p:` invites: set **Settings → Network → Connection backend** to **libp2p**. Listeners without Spore can tune in from the browser via [SporeFM](https://sporefm.scobrudot.dev) or the [web listener](https://scobru.github.io/spore/listen/).
+
+---
+
 ## ⚡ Why Spore?
 
 Traditional P2P clients either rely on centralized indexing servers (like original Soulseek) or leak network telemetry. Cloud streaming platforms lock users behind subscription paywalls and algorithms.
@@ -108,7 +158,9 @@ For a deep dive into the internal design, see [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ---
 
-## 🚀 Getting Started
+## 🛠️ Building from Source
+
+Only needed to hack on Spore. To just use it, see [Quick Start](#-quick-start-no-build-needed).
 
 ### Prerequisites
 - [Node.js](https://nodejs.org/) (v20+ recommended)
