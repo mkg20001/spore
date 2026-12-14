@@ -59,7 +59,7 @@ Grab the file for your system from the [Releases page](https://github.com/scobru
 2. **My Shares**: add the music folders you want to share.
 3. **Search** to dig through other peers' libraries, **Radio FM** to broadcast or listen, **Chat** for the lobby.
 
-No Freenet node? Spore still works peer to peer through `lp2p:` invites: set **Settings → Network → Connection backend** to **libp2p**. Listeners without Spore can tune in from the browser via [SporeFM](https://sporefm.scobrudot.dev) or the [web listener](https://scobru.github.io/spore/listen/).
+No Freenet node? Spore still works peer to peer through `lp2p:` invites: set **Settings → Network → Connection backend** to **libp2p**. Listeners without Spore can tune in from the browser via [SporeFM](https://sporefm.scobrudot.dev) or the [web listener](https://sporefm.scobrudot.dev/listen/).
 
 ---
 
@@ -106,7 +106,7 @@ Traditional P2P clients either rely on centralized indexing servers (like origin
 - **Open links in Spore**: Spore registers the `spore:` link type, so clicking **Tune In on Spore** in Radica (or any `spore:radio:<roomId>` link) opens Spore on the Radio → Listen tab with the link filled in. A running Spore gets the link instead of a second copy starting.
 - **List on SporeFM**: opt-in, next to *List in #lobby*. While live, Spore announces the station every 30s to the SporeFM hub (`https://sporefm.scobrudot.dev`, override with `localStorage.spore_hub_url`) with its `spore:radio:` link and, in libp2p mode, its `lp2p:` invite, so people without Spore or a Freenet node can find it and listen in the browser. Unticking or stopping unlists it; a crash drops off after the hub's timeout.
 - **Manual WebRTC Fallback**: Optional collapsed fallback for LAN/direct SDP exchange without a Freenet node.
-- **Browser Listener**: `listen/` is a standalone web page that tunes in to a libp2p-mode broadcast without installing Spore. It runs a libp2p-rtc node in the page (the published [`@libp2p-rtc/web`](https://free-network.github.io/libp2p-rtc/sdk/) SDK) and decodes Opus with WebCodecs. Paste the station's `lp2p:` invite (Broadcast → Advanced → Generate Invite Code: one code for any number of listeners), or link to it as `…/listen/#lp2p:…`. `npm run dev:listen` serves it on port 1620; `npm run build:listen` builds a static site into `dist-listen/`.
+- **Browser Listener**: `listen/` is a standalone web page that tunes in to a libp2p-mode broadcast without installing Spore. It runs a libp2p-rtc node in the page (the published [`@libp2p-rtc/web`](https://free-network.github.io/libp2p-rtc/sdk/) SDK) and decodes Opus with WebCodecs. Paste the station's `lp2p:` invite (Broadcast → Advanced → Generate Invite Code: one code for any number of listeners), or link to it as `…/listen/#lp2p:…`. `npm run dev:listen` serves it on port 1620; `npm run build:listen` builds a static site into `dist-listen/`. It is hosted at <https://sporefm.scobrudot.dev/listen/>.
 
 ### 6. 🎵 Integrated Hi-Fi Audio Player
 - Docked bottom bar with waveform scrubbing, time remaining, volume control, and codec badge (`FLAC 24-bit`, `MP3 320k`).
@@ -253,7 +253,7 @@ spore/
 
 ---
 
-## 🌐 Landing Page (Freenet & GitHub Pages)
+## 🌐 Landing Page
 
 Spore includes a 100% self-contained, zero-external-CDN landing page in [`docs/`](./docs):
 
@@ -269,9 +269,7 @@ Spore includes a 100% self-contained, zero-external-CDN landing page in [`docs/`
   # Or: freenet publish --contract-type webapp docs/
   ```
 
-- **Publish to GitHub Pages**:
-  - Automatically deployed via [`.github/workflows/pages.yml`](./.github/workflows/pages.yml) on push to `main`.
-  - Or in GitHub repo settings: **Settings > Pages > Build and deployment > Source: Deploy from a branch (`main`, `/docs`)**.
+- **On the web**: [SporeFM](https://github.com/scobru/sporefm) builds this landing page and the browser listener from `main` and serves them at <https://sporefm.scobrudot.dev/spore/> and <https://sporefm.scobrudot.dev/listen/>. They update when the SporeFM image is rebuilt.
 
 ---
 
