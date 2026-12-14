@@ -416,7 +416,7 @@ export function App() {
         {/* Brand */}
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2">
-            <span className="text-xl">🍄</span>
+            <img src="/spore.svg" alt="" className="w-6 h-6" />
             <span className="font-extrabold text-base tracking-tight text-neutral-100 font-mono">SPORE</span>
           </div>
           <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-emerald-950 text-emerald-400 border border-emerald-800/80 font-semibold">
