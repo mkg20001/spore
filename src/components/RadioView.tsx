@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { Track } from '../types';
 import { lobby } from '../lib/freenetLobby';
+import { announceToHub, DEFAULT_HUB_URL } from '../lib/sporefmHub';
 import { StationHeader } from './StationHeader';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { newAudioContext, startPcmPlayback, usingLibp2p } from '../lib/rtc';
@@ -164,6 +165,9 @@ export const RadioView: FC<RadioViewProps> = ({
   const [ringSlot, setRingSlot] = useState(0);
   const [copiedLink, setCopiedLink] = useState(false);
   const [listInLobby, setListInLobby] = useState(false);
+  const [listOnHub, setListOnHub] = useState(() => localStorage.getItem('spore_list_on_sporefm') === 'true');
+  useEffect(() => localStorage.setItem('spore_list_on_sporefm', String(listOnHub)), [listOnHub]);
+  const hubUrl = localStorage.getItem('spore_hub_url') || DEFAULT_HUB_URL;
   const [isEditingSettings, setIsEditingSettings] = useState(false);
 
   // --- Freenet P2P Broadcast (1-click automatic signaling) ---
@@ -546,6 +550,27 @@ export const RadioView: FC<RadioViewProps> = ({
       publish('');
     };
   }, [isBroadcasting, listInLobby, radioPermalink, stationName, genre, djName]);
+
+  const nowPlayingRef = useRef(getNowPlayingLabel);
+  nowPlayingRef.current = getNowPlayingLabel;
+
+  // Public listing on the SporeFM hub, opt-in: the web can find the station (and play it, in libp2p mode).
+  useEffect(() => {
+    if (!isBroadcasting || !listOnHub) return;
+    const base = { room: roomId, station_name: stationName, dj_name: djName, genre, link: radioPermalink };
+    const publish = async () => {
+      // Re-read each beat: the invite changes if the station moves to another relay.
+      const invite = usingLibp2p() ? await libp2p.stationInvite().catch(() => '') : '';
+      await announceToHub(hubUrl, { ...base, now_playing: nowPlayingRef.current(), invite }, true);
+    };
+    const beat = () => void publish().catch((e) => console.warn('[SporeFM hub]', e));
+    beat();
+    const heartbeat = setInterval(beat, 30_000);
+    return () => {
+      clearInterval(heartbeat);
+      void announceToHub(hubUrl, { ...base, now_playing: '', invite: '' }, false).catch(() => {});
+    };
+  }, [isBroadcasting, listOnHub, hubUrl, roomId, radioPermalink, stationName, genre, djName]);
 
   const handleToggleBroadcast = () => {
     if (isBroadcasting) {
@@ -1005,6 +1030,18 @@ export const RadioView: FC<RadioViewProps> = ({
                     className="accent-rose-500"
                   />
                   List in #lobby
+                </label>
+                <label
+                  className="flex items-center gap-1.5 px-2 text-xs font-mono text-neutral-300 cursor-pointer select-none"
+                  title={`List this station on ${hubUrl}, where people without Spore can find it`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={listOnHub}
+                    onChange={(e) => setListOnHub(e.target.checked)}
+                    className="accent-rose-500"
+                  />
+                  List on SporeFM
                 </label>
                 {!isBroadcasting && (
                   <button
