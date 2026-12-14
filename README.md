@@ -6,7 +6,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.99+-orange.svg?logo=rust)](https://www.rust-lang.org)
 [![React](https://img.shields.io/badge/React-19-61dafb.svg?logo=react)](https://react.dev)
 [![Freenet](https://img.shields.io/badge/Network-Freenet-22c55e.svg)](https://freenet.org)
-[![Storage](https://img.shields.io/badge/Storage-BLAKE3%20%7C%20freenet--blob-blueviolet.svg)](https://github.com/scobru/freenet-blob)
+[![Hashing](https://img.shields.io/badge/Hashing-BLAKE3-blueviolet.svg)](https://github.com/BLAKE3-team/BLAKE3)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 **Spore** is a sovereign, lightweight desktop application inspired by the spirit of **Soulseek** and **eMule**, designed from the ground up for underground crate digging, decentralized file sharing, and local audio streaming on the **Freenet** peer-to-peer network.
@@ -85,7 +85,7 @@ Traditional P2P clients either rely on centralized indexing servers (like origin
 
 ### 2. ⚡ Sovereign Transfer Engine
 - **Dedicated Queues**: Real-time tracking of active **Downloads** and **Uploads (Seeding)**.
-- **Wire-Speed Transfer**: Powered by binary data streaming (WebRTC DataChannel chunks / `freenet-blob`).
+- **Direct Transfer**: Files stream peer to peer in chunks over a WebRTC DataChannel (or libp2p-rtc in libp2p mode).
 - **Granular Controls**: Pause, resume, cancel, and clear completed transfers with one click.
 - **Persistent Recovery**: Pauses automatically when a peer goes offline and resumes seamlessly when they reconnect.
 
@@ -139,20 +139,15 @@ To prevent malware injection, trojans (`.exe`, `.scr`, `.bat`), and junk bloat t
 | **Cryptography & Hashing** | [`blake3`](https://crates.io/crates/blake3) (256-bit SIMD accelerated hashing) |
 | **Frontend Framework** | React 19, TypeScript, Vite, Tailwind CSS v4, Lucide Icons |
 | **P2P Directory & Consensus**| [Freenet](https://freenet.org) (Node RPC at `127.0.0.1:7509`, WASM contracts) |
-| **Data Transfer Engine** | Hybrid: Direct P2P via WebRTC (`Freehole`) + Reed-Solomon blob storage (`freenet-blob`) |
+| **Data Transfer Engine** | Direct P2P over WebRTC, or libp2p-rtc (relays, Tor) in libp2p mode |
 
 ---
 
 ## 🔒 Privacy & Network Model
 
-Spore is designed with flexible privacy guarantees:
-
-1. **Direct P2P Mode (Default - Soulseek style):**
-   - Direct connection between peers for maximum wire speed (100+ MB/s).
-   - **VPN Protection**: When running any system VPN (e.g., Mullvad, ProtonVPN, WireGuard), peers only see the VPN's IP address. Your residential IP remains completely hidden.
-2. **Native Freenet Blob Mode (`freenet-blob`):**
-   - Files are split into 256 KB shards with **Reed-Solomon ($K$-of-$N$)** error correction and distributed across Freenet nodes.
-   - 100% anonymous without requiring a VPN.
+- **Direct P2P (default):** downloads and radio connect peers directly over WebRTC (Google's public STUN server helps find a route), so the peers you talk to see your IP address. A system VPN (Mullvad, ProtonVPN, WireGuard…) hides it behind the VPN's address.
+- **libp2p backend (experimental, Settings → Network):** reaches peers directly, through relays or over Tor. Its **Onion-only** mode uses a Tor-only identity, so peers and the directory never see your IP; it is slower, and the peer ID changes at every start.
+- **What goes through Freenet:** the shares directory (who is online and what they share), the lobby and radio room signalling. File contents and audio do not.
 
 For a deep dive into the internal design, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
