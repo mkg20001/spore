@@ -3,7 +3,7 @@
 // Spore's own jitter buffer (startPcmPlayback). The flow mirrors Libp2pLink.listenRadio in
 // src/lib/libp2p.ts: the relay's copy of the stream first, the broadcaster directly as fallback.
 import { RtcChannel, RtcNode, RtcSubscription } from 'https://free-network.github.io/libp2p-rtc/web/dist/index.js';
-import { decodeLibp2pInvite, RADIO_PROTOCOL } from '../lib/libp2pRadio';
+import { decodeLibp2pInvite, parseRadioMessage, RADIO_PROTOCOL, RADIO_PROTOCOL_V2, type RadioMeta } from '../lib/libp2pRadio';
 import { startPcmPlayback } from '../lib/rtc';
 
 export type ConnState = 'connecting' | 'connected' | 'disconnected';
@@ -14,6 +14,8 @@ export interface TuneInCallbacks {
   onRoute: (route: Route) => void;
   /** Frames lost on the way to us (on the relay, or dropped by the broadcaster), as they're reported. */
   onLost: (frames: number) => void;
+  /** The station's name, genre, DJ and title, from stations that send them (radio/2). */
+  onStation: (meta: RadioMeta) => void;
 }
 
 const OPUS_RATE = 48_000;
@@ -81,6 +83,7 @@ const PRESENCE_RETRY_MS = 10_000;
  */
 export async function tuneIn(inviteCode: string, cb: TuneInCallbacks): Promise<{ stream: MediaStream; stop: () => void }> {
   const invite = decodeLibp2pInvite(inviteCode);
+  const protocol = invite.v2 ? RADIO_PROTOCOL_V2 : RADIO_PROTOCOL;
   // Ours for this tune-in: the broadcaster counts us as one listener across reconnects.
   const ticket = invite.ticket ?? crypto.randomUUID();
   const { ctx, pcm, stream } = startPcmPlayback();
@@ -95,7 +98,18 @@ export async function tuneIn(inviteCode: string, cb: TuneInCallbacks): Promise<{
     opus.close();
     void ctx.close().catch(() => {});
   };
-  const onPacket = (e: Event) => opus.decode((e as CustomEvent<Uint8Array>).detail);
+  const onPacket = (e: Event) => {
+    const message = (e as CustomEvent<Uint8Array>).detail;
+    if (!invite.v2) return opus.decode(message);
+    const parsed = parseRadioMessage(message);
+    if (!parsed) return console.warn("[listen] dropping a message of a type we don't know");
+    if ('meta' in parsed) return !stopped && cb.onStation(parsed.meta);
+    opus.decode(parsed.audio);
+  };
+  const onHeader = (e: Event) => {
+    const parsed = parseRadioMessage((e as CustomEvent<Uint8Array>).detail);
+    if (parsed && 'meta' in parsed && !stopped) cb.onStation(parsed.meta);
+  };
   const ended = () => !stopped && cb.onState('disconnected');
 
   try {
@@ -103,7 +117,7 @@ export async function tuneIn(inviteCode: string, cb: TuneInCallbacks): Promise<{
 
     // The broadcaster sends us the packets itself.
     const direct = async () => {
-      const ch = await rtc.open(invite.peer, RADIO_PROTOCOL, { hint: invite.hint });
+      const ch = await rtc.open(invite.peer, protocol, { hint: invite.hint });
       await ch.write(ticket);
       if (stopped) return ch.reset();
       channel?.reset();
@@ -127,6 +141,7 @@ export async function tuneIn(inviteCode: string, cb: TuneInCallbacks): Promise<{
       cb.onRoute('relay');
       cb.onState('connected');
       s.addEventListener('message', onPacket);
+      s.addEventListener('header', onHeader);
       s.addEventListener('gap', (e) => cb.onLost((e as CustomEvent<number>).detail));
       s.addEventListener('eof', ended);
       s.addEventListener('closed', (e) => {
@@ -154,7 +169,7 @@ export async function tuneIn(inviteCode: string, cb: TuneInCallbacks): Promise<{
       if (stopped || !sub) return;
       const retry = () => !stopped && sub && setTimeout(presence, PRESENCE_RETRY_MS);
       rtc
-        .open(invite.peer, RADIO_PROTOCOL, { hint: invite.hint })
+        .open(invite.peer, protocol, { hint: invite.hint })
         .then(async (ch) => {
           await ch.write(`${ticket} stream`);
           if (stopped || !sub) return ch.reset();
