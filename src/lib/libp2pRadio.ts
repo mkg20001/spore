@@ -58,20 +58,20 @@ export function parseRadioMessage(message: Uint8Array): { audio: Uint8Array } | 
   }
 }
 
-/** Radio invite codes for libp2p mode: one per station, no answer code needed. `stream2`, the
- * relayed stream's ticket (radio/2 messages), is optional: without it, listeners dial the
- * broadcaster. Older Spore reads only `stream` (bare Opus), so it never sees `stream2` and tunes in
- * directly on radio/1. `stream` and `ticket` are only in invites from an older Spore; `ticket`
+/** Radio invite codes for libp2p mode: one per station, no answer code needed. `v: 2` says the
+ * broadcaster speaks radio/2. `stream2`, the relayed stream's ticket (radio/2 messages), is
+ * optional: without it, listeners dial the broadcaster. Older Spore reads only `stream` (bare
+ * Opus), so it never sees `stream2` and tunes in directly on radio/1. `stream` and `ticket` are only in invites from an older Spore; `ticket`
  * admits just the listener it made the invite for. */
 const INVITE_PREFIX = 'lp2p:';
 
 export const isLibp2pInvite = (code: string): boolean => code.trim().startsWith(INVITE_PREFIX);
 
 export function encodeLibp2pInvite(peer: string, hint: string, stream: string | null): string {
-  return INVITE_PREFIX + btoa(JSON.stringify({ peer, hint, ...(stream ? { stream2: stream } : {}) }));
+  return INVITE_PREFIX + btoa(JSON.stringify({ peer, hint, v: 2, ...(stream ? { stream2: stream } : {}) }));
 }
 
-/** `stream` is the relayed stream's ticket and `v2` whether it carries radio/2 messages. */
+/** `stream` is the relayed stream's ticket; `v2`: the broadcaster speaks radio/2, on that stream too. */
 export function decodeLibp2pInvite(code: string): { peer: string; hint?: string; ticket?: string; stream?: string; v2: boolean } {
   const parsed = JSON.parse(atob(code.trim().slice(INVITE_PREFIX.length))) as {
     peer?: unknown;
@@ -79,6 +79,7 @@ export function decodeLibp2pInvite(code: string): { peer: string; hint?: string;
     ticket?: unknown;
     stream?: unknown;
     stream2?: unknown;
+    v?: unknown;
   };
   if (
     typeof parsed.peer !== 'string' ||
@@ -94,7 +95,7 @@ export function decodeLibp2pInvite(code: string): { peer: string; hint?: string;
     hint: parsed.hint as string | undefined,
     ticket: parsed.ticket as string | undefined,
     stream: (parsed.stream2 ?? parsed.stream) as string | undefined,
-    v2: parsed.stream2 !== undefined,
+    v2: parsed.v === 2,
   };
 }
 

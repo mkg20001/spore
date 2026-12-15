@@ -16,6 +16,7 @@ assert.equal(parseRadioMessage(new Uint8Array()), null);
 const invite = decodeLibp2pInvite(encodeLibp2pInvite('peer', 'hint', 'rts1.x'));
 assert.equal(invite.stream, 'rts1.x');
 assert.equal(invite.v2, true);
+assert.equal(decodeLibp2pInvite(encodeLibp2pInvite('peer', 'hint', null)).v2, true, 'v2 without a relay');
 const old = decodeLibp2pInvite('lp2p:' + btoa(JSON.stringify({ peer: 'p', stream: 'rts1.old' })));
 assert.deepEqual([old.stream, old.v2], ['rts1.old', false]);
 console.log('radio format: ok');
