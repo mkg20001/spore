@@ -7,7 +7,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { ChannelTransport, RustDataChannel, startPcmPlayback, tapPcm, usingLibp2p } from './rtc';
 import { RtcChannel, RtcNode } from './rtcNode';
-import { encodeAudio, encodeLibp2pInvite, encodeMeta, RADIO_PROTOCOL, RADIO_PROTOCOL_V2, type RadioMeta } from './libp2pRadio';
+import { encodeAudio, encodeLibp2pInvite, encodeMeta, parseRadioMessage, RADIO_PROTOCOL, RADIO_PROTOCOL_V2, type RadioMeta } from './libp2pRadio';
 
 /** Spore's data channels. The opener's first message is the channel's label; after that every
  * message has a leading type byte (1 text, 0 binary), since channels don't tell them apart. */
@@ -132,7 +132,8 @@ const PRESENCE_RETRY_MS = 10_000;
 /** Per-listener radio packet counts, logged when the listener leaves. */
 const radioStats = new WeakMap<RtcChannel, { sent: number; dropped: number }>();
 
-/** A connection-state-shaped handle for radio sessions, so the radio UI treats both backends alike. */
+/** A connection-state-shaped handle for radio sessions, so the radio UI treats both backends alike.
+ * Listener side, it also fires `station` (detail: RadioMeta) when the station's metadata arrives. */
 export class Libp2pRadioSession extends EventTarget {
   /** The libp2p PeerId on the other end, once a channel is up. */
   peer: string | null = null;
@@ -577,7 +578,8 @@ class Libp2pLink {
 
   /**
    * Tunes in to a broadcaster; resolves to the playing audio. With `streamTicket`, through the
-   * relay that carries the broadcast, falling back to a channel to the broadcaster. Call it from
+   * relay that carries the broadcast, falling back to a channel to the broadcaster. `v2`: the
+   * broadcaster speaks radio/2 (its invite says so), so messages are typed and carry metadata. Call it from
    * the click handler: the playback AudioContext is created before the first await (see
    * acquireBroadcast).
    */
@@ -585,8 +587,10 @@ class Libp2pLink {
     peer: string,
     hint: string | undefined,
     ticket: string,
-    streamTicket?: string
+    streamTicket?: string,
+    v2 = false
   ): Promise<{ session: Libp2pRadioSession; stream: MediaStream }> {
+    const protocol = v2 ? RADIO_PROTOCOL_V2 : RADIO_PROTOCOL;
     this.stopPlayer();
     const { ctx, pcm, stream } = startPcmPlayback();
     const session = new Libp2pRadioSession(() => this.stopPlayer());
@@ -595,8 +599,19 @@ class Libp2pLink {
     let packets = 0;
     let lost = 0;
     let decoding: Promise<unknown> = Promise.resolve();
+    const station = (meta: RadioMeta) => this.player === player && session.dispatchEvent(new CustomEvent('station', { detail: meta }));
+    const onHeader = (e: Event) => {
+      const parsed = parseRadioMessage((e as CustomEvent<Uint8Array>).detail);
+      if (parsed && 'meta' in parsed) station(parsed.meta);
+    };
     const decode = (e: Event) => {
-      const packet = (e as CustomEvent<Uint8Array>).detail;
+      let packet = (e as CustomEvent<Uint8Array>).detail;
+      if (v2) {
+        const parsed = parseRadioMessage(packet);
+        if (!parsed) return console.warn('[libp2p] radio: dropping a message of a type we don\'t know');
+        if ('meta' in parsed) return station(parsed.meta);
+        packet = parsed.audio;
+      }
       if (packets++ === 0) console.info(`[libp2p] radio: first packet, context ${ctx.state}`);
       decoding = decoding
         .then(() => invoke<ArrayBuffer>('radio_decode', packet))
@@ -616,7 +631,7 @@ class Libp2pLink {
 
     // The broadcaster sends us the packets itself.
     const direct = async () => {
-      const channel = await node.open(peer, RADIO_PROTOCOL, { hint });
+      const channel = await node.open(peer, protocol, { hint });
       await channel.write(ticket);
       if (this.player !== player) return channel.reset(); // stopped while connecting
       player.channel?.reset();
@@ -636,6 +651,7 @@ class Libp2pLink {
       player.sub = sub;
       session.setState('connected');
       sub.addEventListener('message', decode);
+      sub.addEventListener('header', onHeader);
       sub.addEventListener('gap', (e) => (lost += (e as CustomEvent<number>).detail));
       sub.addEventListener('eof', ended);
       sub.addEventListener('closed', (e) => {
@@ -669,7 +685,7 @@ class Libp2pLink {
       if (this.player !== player || !player.sub) return;
       const retry = () => this.player === player && player.sub && setTimeout(presence, PRESENCE_RETRY_MS);
       node
-        .open(peer, RADIO_PROTOCOL, { hint })
+        .open(peer, protocol, { hint })
         .then(async (channel) => {
           await channel.write(`${ticket} stream`);
           if (this.player !== player || !player.sub) return channel.reset();

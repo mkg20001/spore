@@ -72,7 +72,7 @@ export async function joinRadioOffer(
 ): Promise<{ pc: RTCPeerConnection; answerCode: string; remoteStream: Promise<MediaStream> }> {
   if (isLibp2pInvite(inviteCode)) {
     const invite = decodeLibp2pInvite(inviteCode);
-    const { session, stream } = await libp2p.listenRadio(invite.peer, invite.hint, invite.ticket ?? ticket, invite.stream);
+    const { session, stream } = await libp2p.listenRadio(invite.peer, invite.hint, invite.ticket ?? ticket, invite.stream, invite.v2);
     return { pc: session as unknown as RTCPeerConnection, answerCode: "", remoteStream: Promise.resolve(stream) };
   }
   const pc = createPeerConnection(RTC_CONFIG);

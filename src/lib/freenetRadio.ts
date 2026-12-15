@@ -17,7 +17,7 @@ import { blake3 } from "@noble/hashes/blake3.js";
 import radioWasmUrl from "../wasm/radio_contract.wasm?url";
 import { resolveFreenetWsUrl } from "./freenetP2p";
 import { completeRadioOffer, createRadioOffer, joinRadioOffer } from "./webrtcSignal";
-import { decodeLibp2pInvite, isLibp2pInvite } from "./libp2pRadio";
+import { decodeLibp2pInvite, isLibp2pInvite, type RadioMeta } from "./libp2pRadio";
 
 export interface StationInfo {
   station_name: string;
@@ -453,6 +453,10 @@ export class FreenetRadioListener {
               return;
             }
             this.pc = pc;
+            // libp2p radio/2: the station's metadata, live from the stream itself.
+            pc.addEventListener("station", (e) => {
+              if (!this.stopped) callbacks.onStationUpdate({ ...(e as CustomEvent<RadioMeta>).detail, live: true, ts: Date.now() });
+            });
             pc.addEventListener("connectionstatechange", () => {
               callbacks.onConnectionState(pc.connectionState);
               if (pc.connectionState === "connected") {
