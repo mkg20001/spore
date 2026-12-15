@@ -537,6 +537,12 @@ export const RadioView: FC<RadioViewProps> = ({
     return () => clearInterval(heartbeat);
   }, [isBroadcasting, currentBroadcastTrack, currentPlayingTrack, sourceMode, externalUrl, stationName, genre, djName]);
 
+  // libp2p listeners get the same metadata in the stream itself (radio/2).
+  useEffect(() => {
+    if (!isBroadcasting || !usingLibp2p()) return;
+    libp2p.setRadioMetadata({ station_name: stationName, genre, dj_name: djName, now_playing: getNowPlayingLabel() });
+  }, [isBroadcasting, currentBroadcastTrack, currentPlayingTrack, sourceMode, externalUrl, stationName, genre, djName]);
+
   // Public listing in #lobby, opt-in; same 30s heartbeat, unlisted (empty link) when stopped or unticked.
   useEffect(() => {
     if (!isBroadcasting || !listInLobby) return;

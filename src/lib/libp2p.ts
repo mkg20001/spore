@@ -7,7 +7,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { ChannelTransport, RustDataChannel, startPcmPlayback, tapPcm, usingLibp2p } from './rtc';
 import { RtcChannel, RtcNode } from './rtcNode';
-import { encodeLibp2pInvite, RADIO_PROTOCOL } from './libp2pRadio';
+import { encodeAudio, encodeLibp2pInvite, encodeMeta, RADIO_PROTOCOL, RADIO_PROTOCOL_V2, type RadioMeta } from './libp2pRadio';
 
 /** Spore's data channels. The opener's first message is the channel's label; after that every
  * message has a leading type byte (1 text, 0 binary), since channels don't tell them apart. */
@@ -194,6 +194,8 @@ class Libp2pLink {
   private readonly channels = new Map<number, RtcChannel>();
   /** Radio listeners by PeerId. */
   private readonly radioListeners = new Map<string, RadioListener>();
+  /** Our station's metadata as a radio/2 message, once RadioView set it. */
+  private radioMeta: Uint8Array | null = null;
   /** Called with each new radio listener (a PeerId we haven't seen in this broadcast). */
   onRadioListener: ((peer: string, session: Libp2pRadioSession) => void) | null = null;
   /** Called for channels remote peers open. */
@@ -264,6 +266,7 @@ class Libp2pLink {
     await node.register(P2P_PROTOCOL, (channel) => this.onIncoming(channel));
     // Live: a listener that's behind loses our oldest packets, not the newest, and hears of it.
     await node.register(RADIO_PROTOCOL, (channel) => this.onListener(channel), { framing: 'live' });
+    await node.register(RADIO_PROTOCOL_V2, (channel) => this.onListener(channel), { framing: 'live' });
     console.info(`[libp2p] rtc-node ${node.peerId} ready`);
     return { node, info: { peerId: node.peerId, hint: node.hint, warnings } };
   }
@@ -420,6 +423,8 @@ class Libp2pLink {
         const relayed = mode === 'stream';
         (relayed ? broadcast.presence : broadcast.listeners).add(channel);
         refreshListener(listener, broadcast.presence);
+        // Relayed listeners get metadata from the stream's header instead.
+        if (!relayed && channel.protocol === RADIO_PROTOCOL_V2 && this.radioMeta) channel.write(this.radioMeta).catch(() => {});
         const listening = broadcast.listeners.size + broadcast.presence.size;
         console.info(`[libp2p] radio: ${channel.peer} tuned in${relayed ? ' through the relay' : ''} (${listening} listening)`);
         const current = () => listener.channel === channel;
@@ -473,11 +478,13 @@ class Libp2pLink {
           at += 2 + len;
           // Without credit the relay is behind: drop the packet (live audio). The relay drops
           // the oldest ones for listeners who are.
-          created.stream?.channel.send(packet);
+          const message = encodeAudio(packet);
+          created.stream?.channel.send(message);
           // Live channels hand credit straight back; the node drops a slow listener's oldest packets.
           for (const listener of created.listeners) {
             const stats = radioStats.get(listener);
-            if (stats) stats[listener.send(packet) ? 'sent' : 'dropped']++;
+            const sent = listener.send(listener.protocol === RADIO_PROTOCOL_V2 ? message : packet);
+            if (stats) stats[sent ? 'sent' : 'dropped']++;
           }
         }
       });
@@ -504,6 +511,28 @@ class Libp2pLink {
     );
   }
 
+  /**
+   * The station's name, genre, DJ and title for radio/2 listeners: the relayed stream's header,
+   * which relays send each new subscriber first and current ones when it changes, and a message
+   * to each direct listener. Metadata like the last isn't sent again. Kept across broadcasts.
+   */
+  setRadioMetadata(meta: RadioMeta): void {
+    const message = encodeMeta(meta);
+    const last = this.radioMeta;
+    if (last && last.length === message.length && last.every((byte, i) => byte === message[i])) return;
+    this.radioMeta = message;
+    const broadcast = this.broadcast;
+    if (!broadcast) return;
+    if (broadcast.stream) this.setStreamHeader(broadcast.stream.channel, message);
+    for (const listener of broadcast.listeners) {
+      if (listener.protocol === RADIO_PROTOCOL_V2) listener.write(message).catch(() => {});
+    }
+  }
+
+  private setStreamHeader(channel: RtcChannel, message: Uint8Array) {
+    channel.setHeader(message).catch((err) => console.warn("[libp2p] radio: the relay didn't take the station's metadata:", err));
+  }
+
   /** Publishes the broadcast through a relay. Without one, listeners tune in directly. */
   private async publishStream(broadcast: Broadcast): Promise<void> {
     try {
@@ -514,6 +543,7 @@ class Libp2pLink {
       const published = { channel, ticket };
       broadcast.stream = published;
       console.info('[libp2p] radio: a relay carries the broadcast');
+      if (this.radioMeta) this.setStreamHeader(channel, this.radioMeta);
       channel.addEventListener('ticket', (e) => {
         published.ticket = (e as CustomEvent<string>).detail;
         console.info('[libp2p] radio: the broadcast moved to another relay');
