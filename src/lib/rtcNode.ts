@@ -285,6 +285,15 @@ export class RtcChannel extends EventTarget {
     return new Promise((sent, failed) => this.queue.push({ bytes: toBytes(data), sent, failed }));
   }
 
+  /** A published stream's header (at most 65508 bytes): relays keep the latest and send it to
+   * each new subscriber before any message, and to current ones when it changes. */
+  setHeader(data: Uint8Array | string): Promise<void> {
+    if (this.closed) return Promise.reject(new Error(`channel ${this.id} is closed`));
+    let binary = '';
+    for (const byte of toBytes(data)) binary += String.fromCharCode(byte);
+    return this.request('set_header', { ch: this.id, header: btoa(binary) }).then(() => {});
+  }
+
   /** Half-close once queued messages are out: we send nothing more. */
   close(): void {
     if (this.closed) return;
