@@ -2,6 +2,7 @@ import { FC, FormEvent, useEffect, useRef, useState } from 'react';
 import { Check, Copy, Disc3, Headphones, Play, Square } from 'lucide-react';
 import { FreenetRadioListener, StationInfo } from '../lib/freenetRadio';
 import { joinRadioOffer } from '../lib/webrtcSignal';
+import type { RadioMeta } from '../lib/libp2pRadio';
 import { StationHeader } from './StationHeader';
 
 interface ListenViewProps {
@@ -109,6 +110,9 @@ export const ListenView: FC<ListenViewProps> = ({ listenLink, onListeningChange 
     try {
       const { pc, answerCode, remoteStream } = await joinRadioOffer(joinCodeInput.trim());
       pc.addEventListener('connectionstatechange', () => setJoinState(pc.connectionState));
+      // libp2p radio/2 stations send their metadata in the stream.
+      setRemoteStation(null);
+      pc.addEventListener('station', (e) => setRemoteStation({ ...(e as CustomEvent<RadioMeta>).detail, live: true, ts: Date.now() }));
       setJoinState(pc.connectionState);
       setJoinAnswerCode(answerCode);
       remoteStream.then((stream) => {

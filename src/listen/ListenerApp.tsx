@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { Disc3, Headphones, Play, Square } from 'lucide-react';
 import { StationHeader } from '../components/StationHeader';
-import { isLibp2pInvite, shortPeer } from '../lib/libp2pRadio';
+import { isLibp2pInvite, shortPeer, type RadioMeta } from '../lib/libp2pRadio';
 import { ConnState, opusUnsupported, Route, startNode, tuneIn } from './radio';
 
 const formatSeconds = (secs: number) => {
@@ -28,6 +28,7 @@ export function ListenerApp() {
   const [state, setState] = useState<ConnState | null>(null);
   const [route, setRoute] = useState<Route | null>(null);
   const [lost, setLost] = useState(0);
+  const [station, setStation] = useState<RadioMeta | null>(null);
   const [seconds, setSeconds] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [myPeer, setMyPeer] = useState<string | null>(null);
@@ -61,6 +62,7 @@ export function ListenerApp() {
     setState(null);
     setRoute(null);
     setLost(0);
+    setStation(null);
     if (audioRef.current) audioRef.current.srcObject = null;
   };
 
@@ -78,6 +80,7 @@ export function ListenerApp() {
         onState: setState,
         onRoute: setRoute,
         onLost: (n) => setLost((l) => l + n),
+        onStation: setStation,
       });
       stopRef.current = stopTuning;
       if (audioRef.current) {
@@ -111,11 +114,13 @@ export function ListenerApp() {
       <StationHeader
         icon={Headphones}
         active={live}
-        title={listening ? 'Spore Radio' : 'Not tuned in'}
+        title={listening ? station?.station_name || 'Spore Radio' : 'Not tuned in'}
         badge={!listening ? 'IDLE' : state === 'connected' ? 'LIVE' : state === 'connecting' ? 'CONNECTING' : 'OFFLINE'}
         meta={
           listening && broadcaster
             ? [
+                ...(station?.dj_name ? [<>DJ: <b className="text-emerald-400">@{station.dj_name}</b></>] : []),
+                ...(station?.genre ? [<span className="text-neutral-300">{station.genre}</span>] : []),
                 <span title={broadcaster}>
                   Broadcaster <b className="text-emerald-400">{shortPeer(broadcaster)}</b>
                 </span>,
@@ -193,8 +198,11 @@ export function ListenerApp() {
               </div>
               <div className="flex-1 min-w-0 w-full text-center sm:text-left">
                 <div className="text-lg font-bold text-neutral-100 truncate">
-                  {live ? 'Live broadcast' : listening ? 'Tuning in…' : 'Nothing yet'}
+                  {live ? station?.now_playing || 'Live broadcast' : listening ? 'Tuning in…' : 'Nothing yet'}
                 </div>
+                {live && station?.station_name && (
+                  <div className="text-sm font-medium text-emerald-400 truncate mt-0.5">on {station.station_name}</div>
+                )}
                 <audio ref={audioRef} autoPlay controls className="w-full mt-4" />
               </div>
             </div>
