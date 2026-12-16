@@ -6,11 +6,19 @@
   <title>Spore — share and stream music peer to peer, on Freenet</title>
   <meta name="description" content="Spore is an experimental desktop app to share music folders, search other people's libraries and run a live radio, peer to peer over Freenet. You need a Freenet node and the Spore app.">
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <meta name="theme-color" content="#0e0d0b">
+  <link rel="preload" href="./fonts/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
   <header class="top">
-    <a class="brand" href="#"><img src="./favicon.svg" alt="" width="28" height="28"> Spore</a>
+    <a class="brand" href="#">
+      <img class="logo" src="./favicon.svg" alt="" width="48" height="48">
+      <div>
+        <h1>Spore</h1>
+        <p class="tagline">Peer-to-peer music on Freenet · experimental · open source · MIT</p>
+      </div>
+    </a>
     <nav>
       <a href="#start">Get started</a>
       <a href="#features">What it does</a>
@@ -18,11 +26,14 @@
       <a href="https://github.com/scobru/spore">GitHub</a>
     </nav>
   </header>
+  <div class="dial" aria-hidden="true">
+    <div class="dial-scale"><span>88</span><span>92</span><span>96</span><span>100</span><span>104</span><span>108</span></div>
+    <div class="needle"></div>
+  </div>
 
   <main>
     <section class="hero">
-      <p class="tag">Experimental · open source · MIT</p>
-      <h1>Share and stream music peer to peer, on Freenet.</h1>
+      <p class="lead">Share and stream music peer to peer, on Freenet.</p>
       <p class="lead">
         Spore is a desktop app in the spirit of Soulseek: share your music folders, search other people's libraries,
         download what you like and run a live radio station. There is no Spore server in the middle;
