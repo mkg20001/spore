@@ -83,6 +83,7 @@ jobs:
             - **Linux**: `.AppImage` / `.deb`
             
             ### Features
+            - Radio listener tuner state machine: automatic direct fallback when a relayed stream closes cleanly or goes silent for 8s, Freenet node URL & contract pointer timeout fixes
             - DJ Mic Talkover in Playlist radio mode (Hold to Talk `(T)` / Mic On Air latch, smooth music ducking on air and locally, VU meter, Voice FX, live `DJ ON MIC` badge)
             - Live Liner Notes: stream per-track `.description`/`.txt`/`.nfo`/tag notes and folder/playlist notes to Spore and web listeners with collapsible cards, clickable links, 20-track session history, in-app note editor (Radio & Edit Tags), and built-in guide
             - Folder queue picker in Broadcast Queue (Load / +Add album subfolders in natural track order)
