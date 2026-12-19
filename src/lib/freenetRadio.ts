@@ -18,6 +18,7 @@ import radioWasmUrl from "../wasm/radio_contract.wasm?url";
 import { resolveFreenetWsUrl } from "./freenetP2p";
 import { completeRadioOffer, createRadioOffer, joinRadioOffer } from "./webrtcSignal";
 import { decodeLibp2pInvite, isLibp2pInvite, type RadioMeta } from "./libp2pRadio";
+import { usingLibp2p } from "./rtc";
 
 export interface StationInfo {
   station_name: string;
@@ -212,6 +213,8 @@ export class FreenetRadioBroadcaster {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private stopped = false;
   private lastStation: StationInfo | null = null;
+  private stream: MediaStream | null = null;
+  private lastSharedInvite = "";
 
   async start(
     roomId: string,
@@ -225,6 +228,8 @@ export class FreenetRadioBroadcaster {
   ): Promise<void> {
     this.stopped = false;
     this.lastStation = station;
+    this.stream = stream;
+    this.lastSharedInvite = "";
     callbacks.onStatus?.("Connecting to local Freenet node (127.0.0.1:7509)…");
 
     const { key, code, params } = await radioContractKey(roomId);
@@ -327,6 +332,7 @@ export class FreenetRadioBroadcaster {
     }
 
     callbacks.onStatus?.("Live on Freenet P2P");
+    if (usingLibp2p()) void this.publishSharedInvite();
 
     // Safety poll every 3s in case a notification was missed
     this.pollTimer = setInterval(() => {
@@ -352,10 +358,44 @@ export class FreenetRadioBroadcaster {
     );
   }
 
+  /** Build a `signals.shared` delta in libp2p mode when the station's invite is new or changed. */
+  private async sharedSignalDelta(): Promise<RadioRoomState["signals"]> {
+    if (this.stopped || !usingLibp2p() || !this.stream) return {};
+    try {
+      const { pc, inviteCode } = await createRadioOffer(this.stream);
+      if (pc) {
+        pc.close();
+        return {};
+      }
+      if (this.stopped || !inviteCode || inviteCode === this.lastSharedInvite) return {};
+      this.lastSharedInvite = inviteCode;
+      const now = Date.now();
+      return {
+        shared: {
+          listener_id: "shared",
+          joined_at: now,
+          offer: inviteCode,
+          ts: now,
+        },
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  private async publishSharedInvite(): Promise<void> {
+    const signals = await this.sharedSignalDelta();
+    if (!this.stopped && Object.keys(signals).length > 0) {
+      await this.pushDelta({ signals }).catch(() => {});
+    }
+  }
+
   async updateStation(station: StationInfo): Promise<void> {
     this.lastStation = station;
     if (this.stopped) return;
-    await this.pushDelta({ station, signals: {} });
+    const signals = await this.sharedSignalDelta();
+    if (this.stopped) return;
+    await this.pushDelta({ station, signals });
   }
 
   private emitListeners(cb: (listeners: ListenerPeerInfo[]) => void) {
@@ -385,6 +425,8 @@ export class FreenetRadioBroadcaster {
     this.peers.clear();
     this.negotiating.clear();
     this.invited.clear();
+    this.stream = null;
+    this.lastSharedInvite = "";
     closeApi(this.api);
     this.api = null;
     this.key = null;
