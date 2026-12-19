@@ -134,6 +134,13 @@ fn get_freenet_proxy_ws_url(target_url: String) -> Result<String, String> {
 /// - Microphone: wry only answers permission requests when given a handler, which Tauri doesn't
 ///   do, so WebKit denies `getUserMedia`. Grant audio-only capture (radio mic/line-in) and device
 ///   listing; camera and screen requests keep WebKit's default (deny).
+/// The e2e harness's run (`SPORE_E2E=1`, e2e/): mock capture devices, and the page's test handle. Debug builds
+/// only, so a release build never fakes its microphone whatever its environment says.
+#[tauri::command]
+fn e2e_mode() -> bool {
+    cfg!(debug_assertions) && std::env::var("SPORE_E2E").is_ok_and(|v| v == "1")
+}
+
 #[cfg(target_os = "linux")]
 fn configure_webkitgtk_media(webview: tauri::webview::PlatformWebview) {
     use webkit2gtk::glib::prelude::*;
@@ -158,6 +165,10 @@ fn configure_webkitgtk_media(webview: tauri::webview::PlatformWebview) {
         eprintln!("[spore] WebKitGTK settings unavailable; WebRTC and media capture stay disabled");
         return;
     };
+    if e2e_mode() {
+        // The e2e harness: WebKit's mock microphone (a tone) instead of any real device.
+        settings.set_enable_mock_capture_devices(true);
+    }
     if settings.enables_webrtc() && settings.enables_media_stream() {
         return;
     }
@@ -231,6 +242,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            e2e_mode,
             scan_music_folder,
             compute_file_hash,
             save_track_tags,

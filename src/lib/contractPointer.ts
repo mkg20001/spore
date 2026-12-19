@@ -78,12 +78,19 @@ export function advance(floor: Floor, record: PointerRecord): Floor {
 }
 
 /** `ok: false` when the pointer couldn't be read or verified, so the next connection retries. */
+/** How long a pointer read may take; a fresh node can leave a GET for an unknown contract unanswered. */
+const POINTER_TIMEOUT_MS = 15_000;
+
 async function resolve(api: FreenetWsApi, bundledHash: Uint8Array): Promise<{ codeHash: Uint8Array; ok: boolean }> {
   let floor = loadFloor(bundledHash);
   let ok = true;
   const params = pointerParams();
   try {
-    const res = await api.get(new GetRequest(pointerKey(params), false, false, false));
+    // A node that has never seen the pointer may not answer at all: give up and use the floor.
+    const res = await Promise.race([
+      api.get(new GetRequest(pointerKey(params), false, false, false)),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("reading the contract pointer timed out")), POINTER_TIMEOUT_MS)),
+    ]);
     const state = (res as { state?: Uint8Array | number[] })?.state;
     if (state && state.length > 0) {
       const record = await invoke<PointerRecord>("verify_contract_pointer", {

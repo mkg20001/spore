@@ -66,6 +66,34 @@
           '';
         };
 
+        # The e2e harness (e2e/, `npm run e2e`): the dev shell plus a virtual X server, xdotool for clicks that count
+        # as user gestures, ImageMagick for screenshots, PulseAudio for each instance's private null sinks (real-time
+        # playback, no sound card), and software GL: a host without /run/opengl-driver (a CI
+        # runner) has no EGL/GLX vendor for nixpkgs' libglvnd, so WebKitGTK is pointed at mesa's llvmpipe.
+        devShells.e2e = pkgs.mkShell {
+          inputsFrom = [ spore ];
+          packages = with pkgs; [ cargo-tauri xvfb xdotool imagemagick pulseaudio ];
+          shellHook = ''
+            [ ! -f package.json ] || [ -d node_modules ] || npm ci
+          '' + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            export __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
+            export __GLX_VENDOR_LIBRARY_NAME=mesa
+            export LIBGL_DRIVERS_PATH=${pkgs.mesa}/lib/dri
+            export GBM_BACKENDS_PATH=${pkgs.mesa}/lib/gbm
+            export LIBGL_ALWAYS_SOFTWARE=1
+            export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
+          '';
+        };
+
+        # `nix run .#e2e` → build the debug app if needed, then the e2e suite (args go to e2e/run.mjs, e.g.
+        # `-- --only radio-relay-fallback`), inside the e2e shell.
+        apps.e2e = {
+          type = "app";
+          program = toString (pkgs.writeShellScript "spore-e2e" ''
+            exec ${pkgs.nix}/bin/nix develop "''${SPORE_FLAKE:-.}#e2e" --command sh -c '[ -d node_modules ] || npm ci; [ -x src-tauri/target/debug/spore ] || npm run e2e:build; exec node e2e/run.mjs "$@"' spore-e2e "$@"
+          '');
+        };
+
         # `nix run .#dev` → `cargo tauri dev` (vite + app with hot reload) inside the dev shell env.
         # Extra args go to `cargo tauri dev`, e.g. `nix run .#dev -- --config '{...}'` for a second instance.
         apps.dev = {

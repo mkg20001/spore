@@ -1,0 +1,88 @@
+name: E2E
+
+# The e2e suite (e2e/, `nix run .#e2e`): two debug builds of the app on virtual displays of their own, a local
+# Freenet testnet and a local rtc-node relay, the scenarios in e2e/scenarios/. Nothing reaches the public Freenet or
+# libp2p networks; the runner only downloads the pinned freenet and the rtc-node nightly (checked against sha256).
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run per PR or branch: a newer push cancels the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    # Explicit, not -latest: with Nix the host only supplies the kernel (GL comes from the e2e shell's mesa).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v23
+        timeout-minutes: 10
+
+      - name: Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      # Fetched once, so its time shows apart from the build and the tests.
+      - name: Fetch the e2e shell
+        run: nix develop .#e2e --command true
+        timeout-minutes: 15
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          cmd-format: "nix develop .#e2e -c {0}"
+          cache-on-failure: true
+
+      - name: Tool cache (freenet, rtc-node)
+        uses: actions/cache@v4
+        with:
+          path: .e2e/cache
+          key: e2e-tools-${{ hashFiles('e2e/freenet-tools.json') }}-${{ github.run_id }}
+          restore-keys: e2e-tools-${{ hashFiles('e2e/freenet-tools.json') }}-
+
+      - name: Build the app (debug, frontend embedded)
+        run: nix develop .#e2e --command sh -c 'npm ci && npm run e2e:build'
+        timeout-minutes: 30
+
+      - name: Unit self-checks
+        run: nix develop .#e2e --command sh -c 'for t in radio-format radio-mixer radio-tuner liner-notes; do npm run -s test:$t || exit 1; done'
+
+      - name: E2E scenarios
+        run: nix develop .#e2e --command node e2e/run.mjs
+        timeout-minutes: 30
+        env:
+          # The rtc-node nightly lookup hits api.github.com, which rate-limits anonymous requests. Read-only token.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload runs (logs, consoles, screenshots)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .e2e/runs/
+            !.e2e/runs/**/data/
+            !.e2e/runs/**/home/
+            !.e2e/runs/**/cache/
+            !.e2e/runs/**/music/
+            !.e2e/runs/**/downloads/
+            !.e2e/runs/**/freenet/data/
+          retention-days: 14
+          if-no-files-found: warn
+          # .e2e/ is a dot directory, which upload-artifact skips by default.
+          include-hidden-files: true

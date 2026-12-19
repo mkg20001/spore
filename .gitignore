@@ -37,3 +37,6 @@ radio-contract/target/
 
 # Nix build output
 result
+
+# e2e harness runs and tool cache
+.e2e/

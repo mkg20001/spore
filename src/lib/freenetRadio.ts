@@ -15,7 +15,7 @@ import { ContractCodeT } from "@freenetorg/freenet-stdlib/common";
 import { RelatedContractsT } from "@freenetorg/freenet-stdlib/client-request";
 import { blake3 } from "@noble/hashes/blake3.js";
 import radioWasmUrl from "../wasm/radio_contract.wasm?url";
-import { resolveFreenetWsUrl } from "./freenetP2p";
+import { getStoredFreenetUrl, resolveFreenetWsUrl } from "./freenetP2p";
 import { completeRadioOffer, createRadioOffer, joinRadioOffer, sendRadioMeta } from "./webrtcSignal";
 import { decodeLibp2pInvite, isLibp2pInvite, type RadioMeta } from "./libp2pRadio";
 import { usingLibp2p } from "./rtc";
@@ -61,7 +61,6 @@ const asBytes = (b: Uint8Array): number[] => b as unknown as number[];
 const toU8 = (s: Uint8Array | number[]): Uint8Array => (s instanceof Uint8Array ? s : new Uint8Array(s));
 
 const REQUEST_TIMEOUT_MS = 25_000;
-const FREENET_WS_URL = "ws://127.0.0.1:7509/v1/contract/command";
 
 export function withTimeout<T>(p: Promise<T>, label = "Freenet request"): Promise<T> {
   return Promise.race([
@@ -153,7 +152,9 @@ export async function openFreenetSocket(
   onNotify: (n: UpdateNotificationLike) => void,
   onDrop?: (err: Error) => void
 ): Promise<FreenetWsApi> {
-  const effectiveUrl = await resolveFreenetWsUrl(FREENET_WS_URL);
+  // The node the rest of the app uses (spore_freenet_ws_url, 127.0.0.1:7509 by default).
+  const nodeUrl = getStoredFreenetUrl();
+  const effectiveUrl = await resolveFreenetWsUrl(nodeUrl);
   return withTimeout(
     new Promise<FreenetWsApi>((resolve, reject) => {
       let opened = false;
@@ -176,7 +177,7 @@ export async function openFreenetSocket(
             resolve(api);
           },
           onClose: () => {
-            const err = new Error("Freenet node connection closed (is Freenet running on 127.0.0.1:7509?)");
+            const err = new Error(`Freenet node connection closed (is Freenet running at ${new URL(nodeUrl).host}?)`);
             if (!opened) reject(err);
             else onDrop?.(err);
           },
@@ -239,7 +240,7 @@ export class FreenetRadioBroadcaster {
     this.lastStation = station;
     this.stream = stream;
     this.lastSharedInvite = "";
-    callbacks.onStatus?.("Connecting to local Freenet node (127.0.0.1:7509)…");
+    callbacks.onStatus?.(`Connecting to local Freenet node (${new URL(getStoredFreenetUrl()).host})…`);
 
     const { key, code, params } = await radioContractKey(roomId);
     this.key = key;
