@@ -19,7 +19,9 @@
     "test:radio-format": "node scripts/test-radio-format.mjs",
     "test:radio-mixer": "node scripts/test-radio-mixer.mjs",
     "test:liner-notes": "node scripts/test-liner-notes.mjs",
-    "test:radio-tuner": "node scripts/test-radio-tuner.mjs"
+    "test:radio-tuner": "node scripts/test-radio-tuner.mjs",
+    "e2e:build": "tauri build --debug --no-bundle",
+    "e2e": "node e2e/run.mjs"
   },
   "dependencies": {
     "@freenetorg/freenet-stdlib": "^0.4.0",
