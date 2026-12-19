@@ -22,7 +22,7 @@ nix develop .#e2e -c node e2e/run.mjs --list    # --only a,b · --skip a,b · --
 
 ## Not covered
 
-- The WebRTC transport (backend "auto"/"webview"/"rust"): every scenario uses libp2p.
+- Radio and transfers over WebRTC (backends "auto", "webview", "rust"): their scenarios use libp2p.
 - Radio sources other than the playlist: Mic / Line-In, System Audio (the per-instance PulseAudio would make it
   testable), Stream URL (needs a local HTTP stream).
 
