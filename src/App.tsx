@@ -14,6 +14,7 @@ import { ChatView } from './components/ChatView';
 import { useChatAlerts } from './lib/useChatAlerts';
 import { AudioPlayerBar } from './components/AudioPlayerBar';
 import { BrowseSharesModal } from './components/BrowseSharesModal';
+import type { RadioBroadcastMixer } from './lib/radioMixer';
 import {
   FreenetP2pNode,
   PeerInfo,
@@ -60,6 +61,8 @@ export function App() {
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [browsingUser, setBrowsingUser] = useState<string | null>(null);
   const [broadcastStream, setBroadcastStream] = useState<MediaStream | null>(null);
+  const [broadcastMixer, setBroadcastMixer] = useState<RadioBroadcastMixer | null>(null);
+  const [localDuckFactor, setLocalDuckFactor] = useState(1);
   const [isRadioLive, setIsRadioLive] = useState(false);
   const [radioQueue, setRadioQueue] = useState<Track[]>([]);
   const [radioQueueIndex, setRadioQueueIndex] = useState(0);
@@ -658,6 +661,9 @@ export function App() {
               currentPlayingTrack={currentTrack}
               isPlaying={isPlaying}
               broadcastStream={broadcastStream}
+              broadcastMixer={broadcastMixer}
+              onLocalDuckFactorChange={setLocalDuckFactor}
+              isVisible={activeTab === 'radio' && radioSubTab === 'broadcast'}
               onBroadcastingChange={setIsRadioLive}
               broadcastQueue={radioQueue}
               queueIndex={radioQueueIndex}
@@ -678,6 +684,8 @@ export function App() {
         onNext={handleNextTrack}
         onPrev={handlePrevTrack}
         onBroadcastStreamReady={setBroadcastStream}
+        onBroadcastMixerReady={setBroadcastMixer}
+        localDuckFactor={localDuckFactor}
       />
 
       {/* Browse User Shares Modal */}

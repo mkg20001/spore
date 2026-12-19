@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, FC } from 'react';
 import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Disc3 } from 'lucide-react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { Track } from '../types';
+import { RadioBroadcastMixer } from '../lib/radioMixer';
 
 interface AudioPlayerBarProps {
   currentTrack: Track | null;
@@ -12,6 +13,10 @@ interface AudioPlayerBarProps {
   /** Fires once with a MediaStream that always carries whatever this player is currently playing
    *  (survives track changes), for Spore Radio to hand to a listener's RTCPeerConnection. */
   onBroadcastStreamReady?: (stream: MediaStream) => void;
+  /** Fires once with the Web Audio broadcast mixer so RadioView can arm/duck a talkover mic. */
+  onBroadcastMixerReady?: (mixer: RadioBroadcastMixer) => void;
+  /** Multiplier in [0, 1] applied smoothly to the local player during DJ talkover. */
+  localDuckFactor?: number;
 }
 
 export const AudioPlayerBar: FC<AudioPlayerBarProps> = ({
@@ -21,12 +26,16 @@ export const AudioPlayerBar: FC<AudioPlayerBarProps> = ({
   onNext,
   onPrev,
   onBroadcastStreamReady,
+  onBroadcastMixerReady,
+  localDuckFactor = 1,
 }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(85);
   const [isMuted, setIsMuted] = useState(false);
+  const prevDuckRef = useRef(localDuckFactor);
+  const volumeRafRef = useRef<number | null>(null);
 
   // Sync audio source
   useEffect(() => {
@@ -38,7 +47,7 @@ export const AudioPlayerBar: FC<AudioPlayerBarProps> = ({
         const audioSrc = convertFileSrc(currentTrack.path);
         console.log('[Spore Audio] Loading track:', currentTrack.title, 'Source:', audioSrc);
         audio.src = audioSrc;
-        audio.volume = isMuted ? 0 : volume / 100;
+        audio.volume = Math.max(0, Math.min(1, (isMuted ? 0 : volume / 100) * localDuckFactor));
 
         if (isPlaying) {
           audio
@@ -80,12 +89,10 @@ export const AudioPlayerBar: FC<AudioPlayerBarProps> = ({
     const audio = broadcastAudioRef.current;
     if (!audio || !onBroadcastStreamReady || broadcastWired.current) return;
     broadcastWired.current = true;
-    const ctx = new AudioContext();
-    const source = ctx.createMediaElementSource(audio);
-    const destination = ctx.createMediaStreamDestination();
-    source.connect(destination);
-    onBroadcastStreamReady(destination.stream);
-    const unlock = () => void ctx.resume();
+    const mixer = new RadioBroadcastMixer(audio);
+    onBroadcastStreamReady(mixer.stream);
+    onBroadcastMixerReady?.(mixer);
+    const unlock = () => mixer.resume();
     document.addEventListener('pointerdown', unlock, { once: true });
     document.addEventListener('keydown', unlock, { once: true });
   }, []);
@@ -111,11 +118,49 @@ export const AudioPlayerBar: FC<AudioPlayerBarProps> = ({
     else audio.pause();
   }, [isPlaying]);
 
-  // Sync volume
+  // Sync volume (user slider/mute apply immediately; localDuckFactor ramps smoothly)
   useEffect(() => {
-    if (!audioRef.current) return;
-    audioRef.current.volume = isMuted ? 0 : volume / 100;
-  }, [volume, isMuted]);
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    if (volumeRafRef.current !== null) {
+      cancelAnimationFrame(volumeRafRef.current);
+      volumeRafRef.current = null;
+    }
+
+    const clampVol = (v: number) => Math.max(0, Math.min(1, v));
+    const target = clampVol((isMuted ? 0 : volume / 100) * localDuckFactor);
+    const prevDuck = prevDuckRef.current;
+    prevDuckRef.current = localDuckFactor;
+
+    if (prevDuck === localDuckFactor) {
+      audio.volume = target;
+      return;
+    }
+
+    const startVol = audio.volume;
+    const durationMs = localDuckFactor < prevDuck ? 240 : 500;
+    const startTime = performance.now();
+
+    const step = (now: number) => {
+      const progress = Math.min(1, (now - startTime) / durationMs);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      audio.volume = clampVol(startVol + (target - startVol) * eased);
+      if (progress < 1) {
+        volumeRafRef.current = requestAnimationFrame(step);
+      } else {
+        volumeRafRef.current = null;
+      }
+    };
+
+    volumeRafRef.current = requestAnimationFrame(step);
+    return () => {
+      if (volumeRafRef.current !== null) {
+        cancelAnimationFrame(volumeRafRef.current);
+        volumeRafRef.current = null;
+      }
+    };
+  }, [volume, isMuted, localDuckFactor]);
 
   const formatTime = (secs: number) => {
     if (!secs || isNaN(secs)) return '0:00';
@@ -222,6 +267,7 @@ export const AudioPlayerBar: FC<AudioPlayerBarProps> = ({
               const clickPos = (e.clientX - rect.left) / rect.width;
               const newTime = clickPos * effectiveDuration;
               audioRef.current.currentTime = newTime;
+              if (broadcastAudioRef.current) broadcastAudioRef.current.currentTime = newTime;
               setCurrentTime(newTime);
             }}
             className="flex-1 h-1.5 bg-neutral-800 rounded-full cursor-pointer relative overflow-hidden group"

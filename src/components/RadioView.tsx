@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, FC, Dispatch, SetStateAction } from 'react';
+import { useState, useEffect, useRef, useMemo, FC, Dispatch, SetStateAction } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Radio,
@@ -16,19 +16,27 @@ import {
   Trash2,
   RefreshCw,
   Mic,
+  MicOff,
   MonitorSpeaker,
   Link2,
   TriangleAlert,
+  BookOpen,
+  HelpCircle,
+  Pencil,
+  Save,
+  X,
+  FolderOpen,
 } from 'lucide-react';
 import { Track } from '../types';
+import type { RadioBroadcastMixer } from '../lib/radioMixer';
 import { lobby } from '../lib/freenetLobby';
 import { announceToHub, DEFAULT_HUB_URL } from '../lib/sporefmHub';
 import { StationHeader } from './StationHeader';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { newAudioContext, startPcmPlayback, usingLibp2p } from '../lib/rtc';
 import { libp2p } from '../lib/libp2p';
-import { shortPeer } from '../lib/libp2pRadio';
-import { createRadioOffer, completeRadioOffer, inviteNeedsAnswer } from '../lib/webrtcSignal';
+import { META_NOTES_MAX, shortPeer, type RadioMeta } from '../lib/libp2pRadio';
+import { createRadioOffer, completeRadioOffer, inviteNeedsAnswer, sendRadioMeta } from '../lib/webrtcSignal';
 import {
   FreenetRadioBroadcaster,
   ListenerPeerInfo,
@@ -46,6 +54,12 @@ interface RadioViewProps {
   /** A live MediaStream of whatever the docked player is currently playing (null until a track has
    *  loaded once); this is what an invited listener actually hears. */
   broadcastStream: MediaStream | null;
+  /** Web Audio broadcast mixer from AudioPlayerBar, for DJ talkover mic + smooth ducking. */
+  broadcastMixer?: RadioBroadcastMixer | null;
+  /** Smoothly ducks the DJ's local player volume during talkover (1 = full volume). */
+  onLocalDuckFactorChange?: (factor: number) => void;
+  /** False when Radio Broadcast tab is hidden (gates keyboard Push-to-Talk). */
+  isVisible?: boolean;
   onBroadcastingChange?: (live: boolean) => void;
   broadcastQueue: Track[];
   queueIndex: number;
@@ -69,6 +83,15 @@ interface ListenerConnection {
   id: string;
   pc: RTCPeerConnection;
   state: RTCPeerConnectionState;
+}
+
+interface TrackNotes {
+  track_notes: string;
+  track_source: string | null;
+  playlist_notes: string;
+  playlist_source: string | null;
+  track_sidecar_path: string;
+  playlist_sidecar_path: string;
 }
 
 const SILENCE_AFTER_MS = 3000;
@@ -117,6 +140,9 @@ export const RadioView: FC<RadioViewProps> = ({
   currentPlayingTrack,
   isPlaying,
   broadcastStream,
+  broadcastMixer = null,
+  onLocalDuckFactorChange,
+  isVisible = true,
   onBroadcastingChange,
   broadcastQueue,
   queueIndex,
@@ -154,6 +180,40 @@ export const RadioView: FC<RadioViewProps> = ({
   const nativeSystemAudioRef = useRef(false);
   const [outputDevices, setOutputDevices] = useState<{ name: string; description: string }[]>([]);
   const [selectedOutput, setSelectedOutput] = useState(''); // '' = default output
+
+  // DJ Mic Talkover state (playlist mode)
+  const [talkMicDeviceId, setTalkMicDeviceId] = useState(() => localStorage.getItem('spore_talkover_mic_id') || '');
+  useEffect(() => localStorage.setItem('spore_talkover_mic_id', talkMicDeviceId), [talkMicDeviceId]);
+  const [voiceProcessing, setVoiceProcessing] = useState(() => localStorage.getItem('spore_talkover_voice_fx') !== 'false');
+  useEffect(() => localStorage.setItem('spore_talkover_voice_fx', String(voiceProcessing)), [voiceProcessing]);
+  const [duckLevel, setDuckLevel] = useState(() => {
+    const parsed = Number(localStorage.getItem('spore_talkover_duck'));
+    return Number.isFinite(parsed) && parsed >= 0 && parsed <= 0.6 ? parsed : 0.2;
+  });
+  useEffect(() => localStorage.setItem('spore_talkover_duck', String(duckLevel)), [duckLevel]);
+  const [micGain, setMicGain] = useState(() => {
+    const parsed = Number(localStorage.getItem('spore_talkover_mic_gain'));
+    return Number.isFinite(parsed) && parsed >= 0.5 && parsed <= 2.0 ? parsed : 1.0;
+  });
+  useEffect(() => localStorage.setItem('spore_talkover_mic_gain', String(micGain)), [micGain]);
+
+  const [talkMicArmed, setTalkMicArmed] = useState(false);
+  const [talkMicLabel, setTalkMicLabel] = useState<string | null>(null);
+  const [talkMicError, setTalkMicError] = useState<string | null>(null);
+  const [pttHeld, setPttHeld] = useState(false);
+  const [micLatched, setMicLatched] = useState(false);
+  const [micMeterLevel, setMicMeterLevel] = useState(0);
+  const isTalkingOver = talkMicArmed && (pttHeld || micLatched);
+
+  const mountedRef = useRef(true);
+  const sourceModeRef = useRef(sourceMode);
+  sourceModeRef.current = sourceMode;
+  const mixerRef = useRef<RadioBroadcastMixer | null>(broadcastMixer);
+  mixerRef.current = broadcastMixer;
+  const localDuckCbRef = useRef(onLocalDuckFactorChange);
+  localDuckCbRef.current = onLocalDuckFactorChange;
+  const pointerHeldRef = useRef(false);
+  const isArmingRef = useRef(false);
 
   const activeBroadcastStream = sourceMode === 'playlist' ? broadcastStream : externalStream;
 
@@ -200,6 +260,7 @@ export const RadioView: FC<RadioViewProps> = ({
       setPendingInvite({ pc, code: inviteCode });
       setPendingAnswerInput('');
       if (!pc) return; // libp2p: the station's invite; listeners show up in libp2pPeers
+      sendRadioMeta(pc, buildLiveMeta());
       const id = `listener-${Date.now()}`;
       pc.addEventListener('connectionstatechange', () => {
         setListenerConnections((prev) => prev.map((c) => (c.id === id ? { ...c, state: pc.connectionState } : c)));
@@ -253,6 +314,96 @@ export const RadioView: FC<RadioViewProps> = ({
 
   // Track queue progression when broadcasting
   const currentBroadcastTrack = broadcastQueue[queueIndex] || null;
+  const activeDeckTrack = isBroadcasting && currentPlayingTrack ? currentPlayingTrack : currentBroadcastTrack;
+
+  // Liner Notes state (read lazily from Rust sidecar reader when track changes)
+  const [sendNotes, setSendNotes] = useState(() => localStorage.getItem('spore_radio_send_notes') !== 'false');
+  useEffect(() => localStorage.setItem('spore_radio_send_notes', String(sendNotes)), [sendNotes]);
+  const [activeNotes, setActiveNotes] = useState<TrackNotes | null>(null);
+  const [notesTab, setNotesTab] = useState<'track' | 'playlist'>('track');
+  const [editingNotesTab, setEditingNotesTab] = useState<'track' | 'playlist' | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [isSavingNote, setIsSavingNote] = useState(false);
+  const [noteError, setNoteError] = useState<string | null>(null);
+  const [noteStatus, setNoteStatus] = useState<string | null>(null);
+  const [showNotesGuide, setShowNotesGuide] = useState(false);
+
+  // Folder selector for queueing album/genre subfolders
+  const [selectedFolder, setSelectedFolder] = useState('__ALL__');
+  const folderGroups = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of shares) {
+      const key = t.folder || '';
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([key, count]) => ({
+        key,
+        label: key || '(Root folder)',
+        count,
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' }));
+  }, [shares]);
+
+  useEffect(() => {
+    if (selectedFolder !== '__ALL__' && !folderGroups.some((g) => g.key === selectedFolder)) {
+      setSelectedFolder('__ALL__');
+    }
+  }, [folderGroups, selectedFolder]);
+
+  useEffect(() => {
+    const trackPath = activeDeckTrack?.path;
+    if (sourceMode !== 'playlist' || !trackPath || !isTauri()) {
+      setActiveNotes(null);
+      setEditingNotesTab(null);
+      setNoteError(null);
+      return;
+    }
+    let cancelled = false;
+    setEditingNotesTab(null);
+    setNoteError(null);
+    invoke<TrackNotes>('read_track_notes', { trackPath })
+      .then((notes) => {
+        if (!cancelled) setActiveNotes(notes);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setActiveNotes(null);
+          setNoteError(err instanceof Error ? err.message : String(err));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDeckTrack?.path, sourceMode, isVisible]);
+
+  const handleStartEditNote = (tab: 'track' | 'playlist') => {
+    if (!activeNotes) return;
+    setNoteError(null);
+    setNoteStatus(null);
+    setNoteDraft(tab === 'track' ? activeNotes.track_notes : activeNotes.playlist_notes);
+    setEditingNotesTab(tab);
+  };
+
+  const handleSaveNote = async () => {
+    if (!activeNotes || !editingNotesTab || !activeDeckTrack?.path) return;
+    const filePath = editingNotesTab === 'track' ? activeNotes.track_sidecar_path : activeNotes.playlist_sidecar_path;
+    setIsSavingNote(true);
+    setNoteError(null);
+    setNoteStatus(null);
+    try {
+      await invoke('save_note_file', { filePath, content: noteDraft });
+      const refreshed = await invoke<TrackNotes>('read_track_notes', { trackPath: activeDeckTrack.path });
+      setActiveNotes(refreshed);
+      setEditingNotesTab(null);
+      setNoteStatus('Saved to disk');
+      setTimeout(() => setNoteStatus((cur) => (cur === 'Saved to disk' ? null : cur)), 2500);
+    } catch (err) {
+      setNoteError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsSavingNote(false);
+    }
+  };
 
   // The queue is the whole library after a scan and this view stays mounted: only render visible rows.
   const queueScrollRef = useRef<HTMLDivElement>(null);
@@ -310,10 +461,201 @@ export const RadioView: FC<RadioViewProps> = ({
   };
 
   useEffect(() => {
-    if (sourceMode === 'mic') {
+    if (sourceMode === 'mic' || sourceMode === 'playlist') {
       void refreshAudioDevices();
     }
   }, [sourceMode]);
+
+  const handleDisarmTalkMic = () => {
+    pointerHeldRef.current = false;
+    setPttHeld(false);
+    setMicLatched(false);
+    setTalkMicArmed(false);
+    setTalkMicLabel(null);
+    setMicMeterLevel(0);
+    mixerRef.current?.disarmMic();
+  };
+
+  const handleArmTalkMic = async (deviceId?: string, opts?: { processing?: boolean }): Promise<boolean> => {
+    // Resume synchronously inside the user gesture before any await (WebKit requirement).
+    const mixer = mixerRef.current;
+    mixer?.resume();
+    if (!mixer) {
+      setTalkMicError('Audio mixer is not ready yet.');
+      return false;
+    }
+    if (isArmingRef.current) return false;
+    isArmingRef.current = true;
+    setTalkMicError(null);
+    const targetDevice = deviceId ?? talkMicDeviceId;
+    const useFx = opts?.processing ?? voiceProcessing;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          ...(targetDevice ? { deviceId: { exact: targetDevice } } : {}),
+          echoCancellation: useFx,
+          noiseSuppression: useFx,
+          autoGainControl: useFx,
+        },
+        video: false,
+      });
+      if (!mountedRef.current || sourceModeRef.current !== 'playlist') {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+      mixer.setDuckLevel(duckLevel);
+      mixer.setMicVolume(micGain);
+      mixer.armMic(stream, () => {
+        if (!mountedRef.current) return;
+        pointerHeldRef.current = false;
+        setTalkMicArmed(false);
+        setPttHeld(false);
+        setMicLatched(false);
+        setTalkMicLabel(null);
+        setMicMeterLevel(0);
+        setTalkMicError('Microphone disconnected.');
+      });
+      setTalkMicArmed(true);
+      setTalkMicLabel(stream.getAudioTracks()[0]?.label || 'Microphone');
+      void refreshAudioDevices();
+      return true;
+    } catch (err) {
+      if (mountedRef.current) {
+        setTalkMicError(err instanceof Error ? err.message : 'Could not access microphone.');
+      }
+      return false;
+    } finally {
+      isArmingRef.current = false;
+    }
+  };
+
+  const handleSelectTalkMic = (id: string) => {
+    setTalkMicDeviceId(id);
+    if (talkMicArmed) {
+      setPttHeld(false);
+      setMicLatched(false);
+      void handleArmTalkMic(id);
+    }
+  };
+
+  const handleToggleVoiceProcessing = (enabled: boolean) => {
+    setVoiceProcessing(enabled);
+    if (talkMicArmed) {
+      setPttHeld(false);
+      setMicLatched(false);
+      void handleArmTalkMic(talkMicDeviceId, { processing: enabled });
+    }
+  };
+
+  const handleToggleMicLatch = () => {
+    mixerRef.current?.resume();
+    if (micLatched) {
+      setMicLatched(false);
+      return;
+    }
+    if (talkMicArmed) {
+      setMicLatched(true);
+      return;
+    }
+    void handleArmTalkMic().then((ok) => {
+      if (ok && mountedRef.current && sourceModeRef.current === 'playlist') {
+        setMicLatched(true);
+      }
+    });
+  };
+
+  const handlePttPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    mixerRef.current?.resume();
+    pointerHeldRef.current = true;
+    if (talkMicArmed) {
+      setPttHeld(true);
+    } else if (!isArmingRef.current) {
+      void handleArmTalkMic().then((ok) => {
+        if (ok && pointerHeldRef.current && mountedRef.current && sourceModeRef.current === 'playlist') {
+          setPttHeld(true);
+        }
+      });
+    }
+  };
+
+  const handlePttPointerUp = () => {
+    pointerHeldRef.current = false;
+    setPttHeld(false);
+  };
+
+  useEffect(() => {
+    broadcastMixer?.setDuckLevel(duckLevel);
+  }, [broadcastMixer, duckLevel]);
+
+  useEffect(() => {
+    broadcastMixer?.setMicVolume(micGain);
+  }, [broadcastMixer, micGain]);
+
+  useEffect(() => {
+    broadcastMixer?.setTalking(isTalkingOver);
+    onLocalDuckFactorChange?.(isTalkingOver ? duckLevel : 1);
+  }, [broadcastMixer, isTalkingOver, duckLevel, onLocalDuckFactorChange]);
+
+  useEffect(() => {
+    if (!talkMicArmed || !broadcastMixer) {
+      setMicMeterLevel(0);
+      return;
+    }
+    const timer = setInterval(() => setMicMeterLevel(broadcastMixer.getMicLevel()), 50);
+    return () => {
+      clearInterval(timer);
+      setMicMeterLevel(0);
+    };
+  }, [talkMicArmed, broadcastMixer]);
+
+  // Disarm talkover mic when leaving playlist mode so Mic / Line-In doesn't fight over the device.
+  useEffect(() => {
+    if (sourceMode !== 'playlist') {
+      handleDisarmTalkMic();
+      onLocalDuckFactorChange?.(1);
+    }
+  }, [sourceMode, onLocalDuckFactorChange]);
+
+  // Release momentary Push-to-Talk when tab becomes hidden (micLatched stays on for reading #lobby).
+  useEffect(() => {
+    if (!isVisible) {
+      pointerHeldRef.current = false;
+      setPttHeld(false);
+    }
+  }, [isVisible]);
+
+  // Keyboard Push-to-Talk (T key), only when Broadcast tab is visible and mic is armed in playlist mode.
+  useEffect(() => {
+    if (!isVisible || sourceMode !== 'playlist' || !talkMicArmed) return;
+    const isEditable = (el: Element | null) => {
+      if (!el) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (el as HTMLElement).isContentEditable;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'KeyT' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditable(document.activeElement)) return;
+      mixerRef.current?.resume();
+      setPttHeld(true);
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code !== 'KeyT') return;
+      setPttHeld(false);
+    };
+    const onBlur = () => {
+      pointerHeldRef.current = false;
+      setPttHeld(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [isVisible, sourceMode, talkMicArmed]);
 
   const handleConnectMic = async (deviceId?: string) => {
     setSourceError(null);
@@ -440,10 +782,14 @@ export const RadioView: FC<RadioViewProps> = ({
     }
   };
 
-  // Cleanup external source on true unmount
+  // Cleanup external source and talkover mic on true unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       stopExternalSource();
+      mixerRef.current?.disarmMic();
+      localDuckCbRef.current?.(1);
     };
   }, []);
 
@@ -537,11 +883,42 @@ export const RadioView: FC<RadioViewProps> = ({
     return () => clearInterval(heartbeat);
   }, [isBroadcasting, currentBroadcastTrack, currentPlayingTrack, sourceMode, externalUrl, stationName, genre, djName]);
 
-  // libp2p listeners get the same metadata in the stream itself (radio/2).
+  const buildLiveMeta = (): RadioMeta => ({
+    station_name: stationName,
+    genre,
+    dj_name: djName,
+    now_playing: getNowPlayingLabel(),
+    ...(isTalkingOver ? { on_mic: true } : {}),
+    ...(sourceMode === 'playlist' && sendNotes && activeNotes?.track_notes ? { track_notes: activeNotes.track_notes } : {}),
+    ...(sourceMode === 'playlist' && sendNotes && activeNotes?.playlist_notes ? { playlist_notes: activeNotes.playlist_notes } : {}),
+    ...(sourceMode === 'playlist' && activeDeckTrack?.folder ? { folder: activeDeckTrack.folder } : {}),
+  });
+
+  // Push live metadata to libp2p radio/2 listeners AND WebRTC radio-meta channels.
   useEffect(() => {
-    if (!isBroadcasting || !usingLibp2p()) return;
-    libp2p.setRadioMetadata({ station_name: stationName, genre, dj_name: djName, now_playing: getNowPlayingLabel() });
-  }, [isBroadcasting, currentBroadcastTrack, currentPlayingTrack, sourceMode, externalUrl, stationName, genre, djName]);
+    if (!isBroadcasting) return;
+    const meta = buildLiveMeta();
+    if (usingLibp2p()) {
+      libp2p.setRadioMetadata(meta);
+    }
+    broadcasterRef.current?.setLiveMeta(meta);
+    for (const c of listenerConnections) {
+      sendRadioMeta(c.pc, meta);
+    }
+  }, [
+    isBroadcasting,
+    currentBroadcastTrack,
+    currentPlayingTrack,
+    sourceMode,
+    externalUrl,
+    stationName,
+    genre,
+    djName,
+    isTalkingOver,
+    sendNotes,
+    activeNotes,
+    listenerConnections,
+  ]);
 
   // Public listing in #lobby, opt-in; same 30s heartbeat, unlisted (empty link) when stopped or unticked.
   useEffect(() => {
@@ -629,6 +1006,26 @@ export const RadioView: FC<RadioViewProps> = ({
   const handleAddAllShares = () => {
     onSetBroadcastQueue(shares);
     onSetQueueIndex(0);
+  };
+
+  const getFilteredFolderTracks = (): Track[] => {
+    const list = selectedFolder === '__ALL__' ? shares : shares.filter((t) => (t.folder || '') === selectedFolder);
+    return [...list].sort((a, b) => a.filename.localeCompare(b.filename, undefined, { numeric: true, sensitivity: 'base' }));
+  };
+
+  const handleLoadFolder = () => {
+    const tracks = getFilteredFolderTracks();
+    onSetBroadcastQueue(tracks);
+    onSetQueueIndex(0);
+    if (tracks.length > 0 && isBroadcasting && sourceMode === 'playlist') {
+      onPlayTrack(tracks[0]);
+    }
+  };
+
+  const handleAppendFolder = () => {
+    const tracks = getFilteredFolderTracks();
+    if (tracks.length === 0) return;
+    onSetBroadcastQueue((prev) => [...prev, ...tracks]);
   };
 
   const handleRemoveFromQueue = (index: number) => {
@@ -800,6 +1197,156 @@ export const RadioView: FC<RadioViewProps> = ({
                   ))}
                 </div>
               </div>
+
+              {sourceMode === 'playlist' && (
+                <div className="bg-neutral-950/70 border border-neutral-800 rounded-lg p-3 space-y-3 font-mono text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Mic className={`w-3.5 h-3.5 ${isTalkingOver ? 'text-rose-400 animate-pulse' : talkMicArmed ? 'text-emerald-400' : 'text-neutral-500'}`} />
+                      <span className="text-[11px] font-bold uppercase text-neutral-300">DJ Mic Talkover</span>
+                      {isTalkingOver ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/50 animate-pulse">
+                          <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
+                          ON MIC
+                        </span>
+                      ) : talkMicArmed ? (
+                        <span
+                          title={talkMicLabel || 'Microphone armed'}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/40"
+                        >
+                          ARMED
+                        </span>
+                      ) : null}
+                    </div>
+                    <label
+                      className="flex items-center gap-1.5 text-[11px] text-neutral-400 cursor-pointer select-none"
+                      title="Echo cancellation & noise suppression (turn off for studio mic in headphones)"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={voiceProcessing}
+                        onChange={(e) => handleToggleVoiceProcessing(e.target.checked)}
+                        className="accent-emerald-500"
+                      />
+                      Voice FX
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={talkMicDeviceId}
+                      onChange={(e) => handleSelectTalkMic(e.target.value)}
+                      onFocus={() => void refreshAudioDevices()}
+                      aria-label="Talkover microphone"
+                      className="flex-1 min-w-[160px] bg-neutral-900 border border-neutral-800 rounded px-2.5 py-1.5 text-neutral-200"
+                    >
+                      <option value="">Default Microphone</option>
+                      {audioDevices.map((d) => (
+                        <option key={d.deviceId} value={d.deviceId}>
+                          {d.label || `Input (${d.deviceId.slice(0, 8)})`}
+                        </option>
+                      ))}
+                    </select>
+                    {talkMicArmed ? (
+                      <button
+                        type="button"
+                        onClick={handleDisarmTalkMic}
+                        className="px-3 py-1.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 font-semibold rounded flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        <MicOff className="w-3.5 h-3.5" />
+                        Disconnect
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleArmTalkMic()}
+                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-neutral-950 font-bold rounded flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        <Mic className="w-3.5 h-3.5" />
+                        Arm Mic
+                      </button>
+                    )}
+                  </div>
+
+                  {talkMicArmed && (
+                    <div className="h-1.5 w-full bg-neutral-900 rounded-full overflow-hidden border border-neutral-800/80" aria-label="Microphone level">
+                      <div
+                        className={`h-full transition-[width] duration-75 ${
+                          micMeterLevel > 0.85 ? 'bg-rose-500' : micMeterLevel > 0.6 ? 'bg-amber-400' : 'bg-emerald-400'
+                        }`}
+                        style={{ width: `${Math.round(micMeterLevel * 100)}%` }}
+                      />
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onPointerDown={handlePttPointerDown}
+                      onPointerUp={handlePttPointerUp}
+                      onPointerCancel={handlePttPointerUp}
+                      onLostPointerCapture={handlePttPointerUp}
+                      className={`flex-1 min-w-[140px] px-3 py-2 rounded-lg font-bold flex items-center justify-center gap-2 select-none touch-none transition-all cursor-pointer border ${
+                        pttHeld && talkMicArmed
+                          ? 'bg-rose-600 border-rose-400 text-white shadow-[0_0_20px_rgba(244,63,94,0.4)]'
+                          : 'bg-neutral-900 hover:bg-neutral-800 border-neutral-700 text-neutral-200'
+                      }`}
+                    >
+                      <Mic className="w-3.5 h-3.5" />
+                      Hold to Talk (T)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleToggleMicLatch}
+                      className={`flex-1 min-w-[140px] px-3 py-2 rounded-lg font-bold flex items-center justify-center gap-2 transition-all cursor-pointer border ${
+                        micLatched && talkMicArmed
+                          ? 'bg-rose-600 border-rose-400 text-white shadow-[0_0_20px_rgba(244,63,94,0.4)]'
+                          : 'bg-neutral-900 hover:bg-neutral-800 border-neutral-700 text-neutral-200'
+                      }`}
+                    >
+                      {micLatched && talkMicArmed ? <Mic className="w-3.5 h-3.5 animate-pulse" /> : <MicOff className="w-3.5 h-3.5" />}
+                      Mic On Air
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <label className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-neutral-400">
+                        <span>Music Bed</span>
+                        <span className="text-neutral-200">{Math.round(duckLevel * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="0.6"
+                        step="0.05"
+                        value={duckLevel}
+                        onChange={(e) => setDuckLevel(Number(e.target.value))}
+                        className="w-full h-1 bg-neutral-800 accent-emerald-500 cursor-pointer"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-neutral-400">
+                        <span>Mic Gain</span>
+                        <span className="text-neutral-200">{Math.round(micGain * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0.5"
+                        max="2.0"
+                        step="0.05"
+                        value={micGain}
+                        onChange={(e) => setMicGain(Number(e.target.value))}
+                        className="w-full h-1 bg-neutral-800 accent-rose-500 cursor-pointer"
+                      />
+                    </label>
+                  </div>
+
+                  {talkMicError && (
+                    <div className="text-[11px] text-rose-400">{talkMicError}</div>
+                  )}
+                </div>
+              )}
 
               {sourceMode === 'mic' && (
                 <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
@@ -979,6 +1526,180 @@ export const RadioView: FC<RadioViewProps> = ({
                 </div>
               )}
             </div>
+
+            {/* Liner Notes Card (on-air track/folder descriptions + inline editor + user guide) */}
+            {sourceMode === 'playlist' && (
+              <div className="bg-neutral-900/90 border border-neutral-800 rounded-xl p-4 shadow-sm space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <BookOpen className="w-3.5 h-3.5 text-cyan-400" />
+                    <span className="text-xs font-mono text-neutral-300 uppercase font-semibold">
+                      Liner Notes
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                    <label
+                      className="flex items-center gap-1.5 text-neutral-400 cursor-pointer select-none"
+                      title="Stream track and folder descriptions to listeners"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={sendNotes}
+                        onChange={(e) => setSendNotes(e.target.checked)}
+                        className="accent-cyan-500"
+                      />
+                      Send to listeners
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setShowNotesGuide((v) => !v)}
+                      className={`px-2 py-0.5 rounded border inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                        showNotesGuide
+                          ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/50'
+                          : 'bg-neutral-950 text-neutral-400 border-neutral-800 hover:text-neutral-200'
+                      }`}
+                    >
+                      <HelpCircle className="w-3 h-3" />
+                      Guide
+                    </button>
+                  </div>
+                </div>
+
+                {showNotesGuide && (
+                  <div className="bg-neutral-950/90 border border-cyan-900/50 rounded-lg p-3 text-[11px] text-neutral-300 space-y-1.5 leading-relaxed">
+                    <div className="font-mono font-bold text-cyan-400">How Liner Notes work</div>
+                    <ul className="list-disc pl-4 space-y-1 text-neutral-400">
+                      <li>
+                        <b className="text-neutral-200">Edit inside Spore:</b> click <b className="text-neutral-200">Edit / Add Note</b> below (for Track or Folder/Playlist) or edit any track from <b className="text-neutral-200">Shares → Edit (pencil)</b>. Notes are saved as sidecar <code className="text-cyan-300">.description</code> files without modifying audio files or hashes.
+                      </li>
+                      <li>
+                        <b className="text-neutral-200">Sidecar files on disk (yt-dlp compatible):</b> place <code className="text-cyan-300">&lt;track-name&gt;.description</code> (or <code className="text-cyan-300">.txt</code> / <code className="text-cyan-300">.nfo</code> / <code className="text-cyan-300">.md</code>) next to the audio file. Embedded ID3/Vorbis <code className="text-cyan-300">Comment</code> tags are used as fallback.
+                      </li>
+                      <li>
+                        <b className="text-neutral-200">Folder / Playlist notes:</b> add <code className="text-cyan-300">_descrizione playlist.description</code>, <code className="text-cyan-300">playlist.description</code>, <code className="text-cyan-300">description.txt</code>, or <code className="text-cyan-300">README.txt</code> inside the album folder. Files under 4 visible chars are skipped automatically.
+                      </li>
+                      <li>
+                        <b className="text-neutral-200">Folder episodes:</b> use the <b className="text-neutral-200">Folder</b> picker in Broadcast Queue to load an album/genre folder in track order.
+                      </li>
+                    </ul>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                  <div className="flex items-center bg-neutral-950 border border-neutral-800 rounded-md p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNotesTab('track');
+                        setEditingNotesTab(null);
+                      }}
+                      className={`px-2.5 py-1 rounded flex items-center gap-1.5 cursor-pointer transition-colors ${
+                        notesTab === 'track' ? 'bg-cyan-500/20 text-cyan-300 font-semibold' : 'text-neutral-400 hover:text-neutral-200'
+                      }`}
+                    >
+                      Track Note
+                      {activeNotes?.track_notes && <span className="w-1.5 h-1.5 rounded-full bg-cyan-400" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNotesTab('playlist');
+                        setEditingNotesTab(null);
+                      }}
+                      className={`px-2.5 py-1 rounded flex items-center gap-1.5 cursor-pointer transition-colors max-w-[200px] ${
+                        notesTab === 'playlist' ? 'bg-cyan-500/20 text-cyan-300 font-semibold' : 'text-neutral-400 hover:text-neutral-200'
+                      }`}
+                    >
+                      <span className="truncate">{activeDeckTrack?.folder || 'Folder'}</span>
+                      {activeNotes?.playlist_notes && <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />}
+                    </button>
+                  </div>
+
+                  {editingNotesTab === null && (
+                    <button
+                      type="button"
+                      onClick={() => handleStartEditNote(notesTab)}
+                      disabled={!activeDeckTrack || !activeNotes}
+                      className="px-2.5 py-1 rounded bg-neutral-800 hover:bg-neutral-700 disabled:opacity-40 disabled:cursor-not-allowed text-neutral-200 border border-neutral-700 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Pencil className="w-3 h-3" />
+                      Edit / Add Note
+                    </button>
+                  )}
+                </div>
+
+                {editingNotesTab !== null ? (
+                  <div className="space-y-2">
+                    <div className="text-[10px] font-mono text-neutral-500 truncate">
+                      Target: {editingNotesTab === 'track' ? activeNotes?.track_sidecar_path : activeNotes?.playlist_sidecar_path}
+                    </div>
+                    <textarea
+                      value={noteDraft}
+                      onChange={(e) => setNoteDraft(e.target.value.slice(0, META_NOTES_MAX))}
+                      rows={5}
+                      placeholder={
+                        editingNotesTab === 'track'
+                          ? 'Write track liner notes, recording history, credits… (leave empty to remove file)'
+                          : 'Write album / episode description for listeners… (leave empty to remove file)'
+                      }
+                      className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-2 text-xs text-neutral-100 font-sans leading-relaxed focus:outline-none focus:border-cyan-500 resize-y"
+                    />
+                    <div className="flex items-center justify-between text-[11px] font-mono">
+                      <span className="text-neutral-500">{noteDraft.length} / {META_NOTES_MAX}</span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setEditingNotesTab(null)}
+                          className="px-2.5 py-1 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveNote()}
+                          disabled={isSavingNote}
+                          className="px-3 py-1 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-neutral-950 font-bold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Save className="w-3 h-3" />
+                          {isSavingNote ? 'Saving…' : 'Save to Disk'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="bg-neutral-950/60 border border-neutral-800/80 rounded-lg p-3 space-y-1.5">
+                    {(() => {
+                      const sourceLabel = notesTab === 'track' ? activeNotes?.track_source : activeNotes?.playlist_source;
+                      const text = notesTab === 'track' ? activeNotes?.track_notes : activeNotes?.playlist_notes;
+                      if (!activeDeckTrack) {
+                        return <div className="text-[11px] text-neutral-500 font-mono">Select or queue a track to preview and edit liner notes.</div>;
+                      }
+                      if (!text) {
+                        return (
+                          <div className="text-[11px] text-neutral-500 font-sans">
+                            No {notesTab === 'track' ? 'track' : 'folder/playlist'} note found. Click <b>Edit / Add Note</b> to create one, or click <b>Guide</b> for sidecar file naming.
+                          </div>
+                        );
+                      }
+                      return (
+                        <>
+                          {sourceLabel && (
+                            <div className="text-[10px] font-mono text-neutral-500 truncate">Source: {sourceLabel}</div>
+                          )}
+                          <div className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words text-xs text-neutral-300 leading-relaxed font-sans pr-1">
+                            {text}
+                          </div>
+                        </>
+                      );
+                    })()}
+                  </div>
+                )}
+
+                {noteStatus && <div className="text-[11px] font-mono text-emerald-400">{noteStatus}</div>}
+                {noteError && <div className="text-[11px] font-mono text-rose-400">{noteError}</div>}
+              </div>
+            )}
 
             {/* Radica & Freenet Ecosystem Integration Card */}
             {/* Freenet 1-Click Share Link & Live Status */}
@@ -1191,6 +1912,41 @@ export const RadioView: FC<RadioViewProps> = ({
                 </button>
               </div>
             </div>
+
+            {folderGroups.length > 0 && (
+              <div className="flex items-center gap-1.5 mb-3 font-mono text-[11px]">
+                <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <select
+                  value={selectedFolder}
+                  onChange={(e) => setSelectedFolder(e.target.value)}
+                  aria-label="Filter queue by folder"
+                  className="flex-1 min-w-0 bg-neutral-950 border border-neutral-800 rounded px-2 py-1 text-neutral-200 truncate"
+                >
+                  <option value="__ALL__">All Shares ({shares.length})</option>
+                  {folderGroups.map((g) => (
+                    <option key={g.key || '__ROOT__'} value={g.key}>
+                      {g.label} ({g.count})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={handleLoadFolder}
+                  title="Replace queue with selected folder in filename order"
+                  className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-neutral-950 font-bold text-[10px] cursor-pointer shrink-0"
+                >
+                  Load
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAppendFolder}
+                  title="Append selected folder to queue"
+                  className="px-2 py-1 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 text-[10px] cursor-pointer shrink-0"
+                >
+                  + Add
+                </button>
+              </div>
+            )}
 
             {/* Queue List */}
             <div ref={queueScrollRef} className="flex-1 overflow-y-auto pr-1 font-mono text-xs">
