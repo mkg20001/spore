@@ -1,9 +1,11 @@
 import { FC, FormEvent, useEffect, useRef, useState } from 'react';
-import { Check, Copy, Disc3, Headphones, Play, Square } from 'lucide-react';
+import { Check, Copy, Disc3, Headphones, Mic, Play, Square } from 'lucide-react';
 import { FreenetRadioListener, StationInfo } from '../lib/freenetRadio';
 import { joinRadioOffer } from '../lib/webrtcSignal';
 import type { RadioMeta } from '../lib/libp2pRadio';
 import { StationHeader } from './StationHeader';
+import { LinerNotesCard } from './LinerNotesCard';
+import { pushSessionHistory, type SessionHistoryEntry } from '../lib/linerNotes';
 
 interface ListenViewProps {
   /** A `spore:radio:` link picked in the lobby or opened from outside; prefills the link box. */
@@ -38,6 +40,7 @@ export const ListenView: FC<ListenViewProps> = ({ listenLink, onListeningChange 
   const [listenError, setListenError] = useState<string | null>(null);
   const [listenConnState, setListenConnState] = useState<RTCPeerConnectionState | null>(null);
   const [remoteStation, setRemoteStation] = useState<StationInfo | null>(null);
+  const [sessionHistory, setSessionHistory] = useState<SessionHistoryEntry[]>([]);
   const [listenSeconds, setListenSeconds] = useState(0);
 
   useEffect(() => onListeningChange?.(isListening), [isListening, onListeningChange]);
@@ -59,6 +62,7 @@ export const ListenView: FC<ListenViewProps> = ({ listenLink, onListeningChange 
       setListenStatus(null);
       setListenConnState(null);
       setRemoteStation(null);
+      setSessionHistory([]);
       if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
       return;
     }
@@ -104,14 +108,20 @@ export const ListenView: FC<ListenViewProps> = ({ listenLink, onListeningChange 
   const [joinState, setJoinState] = useState<RTCPeerConnectionState | null>(null);
   const [joinError, setJoinError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!remoteStation || (!isListening && !joinState)) return;
+    setSessionHistory((prev) => pushSessionHistory(prev, remoteStation));
+  }, [remoteStation, isListening, joinState]);
+
   const handleJoinRadio = async () => {
     setJoinError(null);
     if (!joinCodeInput.trim()) return;
     try {
       const { pc, answerCode, remoteStream } = await joinRadioOffer(joinCodeInput.trim());
       pc.addEventListener('connectionstatechange', () => setJoinState(pc.connectionState));
-      // libp2p radio/2 stations send their metadata in the stream.
+      // libp2p radio/2 or WebRTC radio-meta stations send their metadata in the stream.
       setRemoteStation(null);
+      setSessionHistory([]);
       pc.addEventListener('station', (e) => setRemoteStation({ ...(e as CustomEvent<RadioMeta>).detail, live: true, ts: Date.now() }));
       setJoinState(pc.connectionState);
       setJoinAnswerCode(answerCode);
@@ -214,7 +224,15 @@ export const ListenView: FC<ListenViewProps> = ({ listenLink, onListeningChange 
 
             {/* Now playing */}
             <div className="bg-neutral-900/90 border border-neutral-800 rounded-xl p-5 shadow-sm">
-              <div className="text-xs font-mono text-neutral-400 uppercase font-semibold mb-4">Now Playing</div>
+              <div className="flex items-center justify-between gap-2 mb-4">
+                <span className="text-xs font-mono text-neutral-400 uppercase font-semibold">Now Playing</span>
+                {live && remoteStation?.on_mic && (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-rose-500/20 text-rose-400 border border-rose-500/50 animate-pulse shrink-0">
+                    <Mic className="w-3 h-3" />
+                    DJ ON MIC
+                  </span>
+                )}
+              </div>
               <div className="flex flex-col sm:flex-row items-center gap-5">
                 <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-lg bg-neutral-800 border border-neutral-700/80 flex items-center justify-center shrink-0 shadow-inner">
                   <Disc3 className={`w-12 h-12 text-cyan-400 ${live ? 'animate-spin' : ''}`} style={{ animationDuration: '4s' }} />
@@ -230,6 +248,13 @@ export const ListenView: FC<ListenViewProps> = ({ listenLink, onListeningChange 
                 </div>
               </div>
             </div>
+
+            <LinerNotesCard
+              trackNotes={remoteStation?.track_notes}
+              playlistNotes={remoteStation?.playlist_notes}
+              folder={remoteStation?.folder}
+              history={sessionHistory}
+            />
           </div>
 
           {/* Manual WebRTC fallback (without Freenet) */}

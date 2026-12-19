@@ -16,7 +16,9 @@
     "publish:freenet": "freenet publish --contract-type webapp docs/",
     "test:retries": "node scripts/test-download-retries.mjs",
     "test:rtc-interop": "node scripts/test-rtc-interop.mjs",
-    "test:radio-format": "node scripts/test-radio-format.mjs"
+    "test:radio-format": "node scripts/test-radio-format.mjs",
+    "test:radio-mixer": "node scripts/test-radio-mixer.mjs",
+    "test:liner-notes": "node scripts/test-liner-notes.mjs"
   },
   "dependencies": {
     "@freenetorg/freenet-stdlib": "^0.4.0",

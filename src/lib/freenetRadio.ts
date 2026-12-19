@@ -16,7 +16,7 @@ import { RelatedContractsT } from "@freenetorg/freenet-stdlib/client-request";
 import { blake3 } from "@noble/hashes/blake3.js";
 import radioWasmUrl from "../wasm/radio_contract.wasm?url";
 import { resolveFreenetWsUrl } from "./freenetP2p";
-import { completeRadioOffer, createRadioOffer, joinRadioOffer } from "./webrtcSignal";
+import { completeRadioOffer, createRadioOffer, joinRadioOffer, sendRadioMeta } from "./webrtcSignal";
 import { decodeLibp2pInvite, isLibp2pInvite, type RadioMeta } from "./libp2pRadio";
 import { usingLibp2p } from "./rtc";
 
@@ -27,6 +27,14 @@ export interface StationInfo {
   now_playing: string;
   live: boolean;
   ts: number;
+  /** True while the DJ is speaking over the stream via talkover mic (carried over libp2p radio/2 or WebRTC radio-meta). */
+  on_mic?: boolean;
+  /** Relative folder name of the track on air. */
+  folder?: string;
+  /** Optional track liner notes. */
+  track_notes?: string;
+  /** Optional folder/playlist liner notes. */
+  playlist_notes?: string;
 }
 
 export interface SignalEntry {
@@ -215,6 +223,7 @@ export class FreenetRadioBroadcaster {
   private lastStation: StationInfo | null = null;
   private stream: MediaStream | null = null;
   private lastSharedInvite = "";
+  private liveMeta: RadioMeta | null = null;
 
   async start(
     roomId: string,
@@ -253,6 +262,7 @@ export class FreenetRadioBroadcaster {
               // libp2p: the station's invite; the listener shows up through libp2p.onRadioListener.
               if (pc) {
                 this.peers.set(sig.listener_id, { pc, answerApplied: false });
+                if (this.liveMeta) sendRadioMeta(pc, this.liveMeta);
                 pc.addEventListener("connectionstatechange", () => {
                   this.emitListeners(callbacks.onListenersChange);
                 });
@@ -398,6 +408,14 @@ export class FreenetRadioBroadcaster {
     await this.pushDelta({ station, signals });
   }
 
+  /** Pushes live stream metadata (notes, folder, on_mic) over every WebRTC peer's `radio-meta` channel. */
+  setLiveMeta(meta: RadioMeta): void {
+    this.liveMeta = meta;
+    for (const { pc } of this.peers.values()) {
+      sendRadioMeta(pc, meta);
+    }
+  }
+
   private emitListeners(cb: (listeners: ListenerPeerInfo[]) => void) {
     cb(
       Array.from(this.peers.entries()).map(([id, { pc }]) => ({
@@ -427,6 +445,7 @@ export class FreenetRadioBroadcaster {
     this.invited.clear();
     this.stream = null;
     this.lastSharedInvite = "";
+    this.liveMeta = null;
     closeApi(this.api);
     this.api = null;
     this.key = null;
@@ -460,6 +479,8 @@ export class FreenetRadioListener {
     let answered = false;
     let sharedFailed = false;
     let joinedAt = Date.now();
+    let liveMeta: RadioMeta | null = null;
+    let contractStation: StationInfo | null = null;
 
     callbacks.onStatus("Connecting to Freenet node…");
     const { key } = await radioContractKey(roomId);
@@ -468,7 +489,19 @@ export class FreenetRadioListener {
     const handleState = (state: RadioRoomState) => {
       if (this.stopped) return;
       if (state.station) {
-        callbacks.onStationUpdate(state.station);
+        contractStation = state.station;
+        if (!state.station.live) {
+          liveMeta = null;
+          callbacks.onStationUpdate(state.station);
+        } else {
+          // Preserve fresher live stream metadata (track_notes, playlist_notes, folder, on_mic) across Freenet heartbeats.
+          callbacks.onStationUpdate({
+            ...state.station,
+            ...(liveMeta ?? {}),
+            live: state.station.live,
+            ts: Math.max(state.station.ts, Date.now()),
+          });
+        }
       }
       const mySig = state.signals?.[listenerId];
       // A libp2p station's invite, made for an earlier listener, works for us too: no waiting for one.
@@ -495,9 +528,16 @@ export class FreenetRadioListener {
               return;
             }
             this.pc = pc;
-            // libp2p radio/2: the station's metadata, live from the stream itself.
+            // libp2p radio/2 or WebRTC radio-meta: live station metadata from the stream itself.
             pc.addEventListener("station", (e) => {
-              if (!this.stopped) callbacks.onStationUpdate({ ...(e as CustomEvent<RadioMeta>).detail, live: true, ts: Date.now() });
+              if (this.stopped) return;
+              liveMeta = (e as CustomEvent<RadioMeta>).detail;
+              callbacks.onStationUpdate({
+                ...(contractStation ?? {}),
+                ...liveMeta,
+                live: contractStation ? contractStation.live : true,
+                ts: Date.now(),
+              });
             });
             pc.addEventListener("connectionstatechange", () => {
               callbacks.onConnectionState(pc.connectionState);

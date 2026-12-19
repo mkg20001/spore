@@ -7,7 +7,27 @@
 // symmetric NAT can fail to establish. Upgrade: add a TURN server to RTC_CONFIG when that happens often.
 import { createPeerConnection, usingLibp2p } from "./rtc";
 import { libp2p } from "./libp2p";
-import { decodeLibp2pInvite, isLibp2pInvite } from "./libp2pRadio";
+import { decodeLibp2pInvite, isLibp2pInvite, normalizeRadioMeta, parseRadioMetaJson, type RadioMeta } from "./libp2pRadio";
+
+export const RADIO_META_CHANNEL = "radio-meta";
+const radioMetaChannels = new WeakMap<RTCPeerConnection, { dc: RTCDataChannel; last: string | null }>();
+
+/** Sends live station metadata (now playing, on_mic, liner notes) over a WebRTC peer's `radio-meta` channel.
+ *  If the channel isn't open yet, the payload is cached and sent automatically when it opens. */
+export function sendRadioMeta(pc: RTCPeerConnection, meta: RadioMeta): void {
+  const entry = radioMetaChannels.get(pc);
+  if (!entry) return;
+  const payload = JSON.stringify(normalizeRadioMeta(meta));
+  if (entry.last === payload) return;
+  entry.last = payload;
+  if (entry.dc.readyState === "open") {
+    try {
+      entry.dc.send(payload);
+    } catch {
+      // ignore transient send errors
+    }
+  }
+}
 
 // In libp2p mode an invite is "lp2p:" + the broadcaster's PeerId and addresses: listeners dial it
 // directly, so there's no answer code. Any lp2p: invite is joined over libp2p, whatever the backend.
@@ -52,6 +72,18 @@ export async function createRadioOffer(stream: MediaStream): Promise<{ pc: RTCPe
   if (usingLibp2p()) return { pc: null, inviteCode: await libp2p.stationInvite() };
   const pc = createPeerConnection(RTC_CONFIG);
   for (const track of stream.getTracks()) pc.addTrack(track, stream);
+  const dc = pc.createDataChannel(RADIO_META_CHANNEL, { ordered: true });
+  const entry = { dc, last: null as string | null };
+  radioMetaChannels.set(pc, entry);
+  dc.addEventListener("open", () => {
+    if (entry.last && dc.readyState === "open") {
+      try {
+        dc.send(entry.last);
+      } catch {
+        // ignore transient send errors
+      }
+    }
+  });
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
   await waitIceGatheringComplete(pc);
@@ -76,6 +108,21 @@ export async function joinRadioOffer(
     return { pc: session as unknown as RTCPeerConnection, answerCode: "", remoteStream: Promise.resolve(stream) };
   }
   const pc = createPeerConnection(RTC_CONFIG);
+  // Assign ondatachannel (not addEventListener): RustPeerConnection only invokes this callback.
+  pc.ondatachannel = ({ channel }) => {
+    if (channel.label !== RADIO_META_CHANNEL) return;
+    channel.addEventListener("message", (ev) => {
+      const raw =
+        typeof ev.data === "string"
+          ? ev.data
+          : ev.data instanceof ArrayBuffer
+            ? new TextDecoder().decode(ev.data)
+            : "";
+      if (!raw) return;
+      const meta = parseRadioMetaJson(raw);
+      if (meta) pc.dispatchEvent(new CustomEvent("station", { detail: meta }));
+    });
+  };
   const remoteStream = new Promise<MediaStream>((resolve) => {
     pc.addEventListener("track", (e) => resolve(e.streams[0]), { once: true });
   });

@@ -1,4 +1,5 @@
 mod contract_pointer;
+mod notes;
 mod rtc;
 mod rtc_node;
 mod scanner;
@@ -36,6 +37,16 @@ async fn compute_file_hash(file_path: String) -> Result<String, String> {
 #[tauri::command]
 async fn save_track_tags(payload: UpdateTagPayload) -> Result<TrackMetadata, String> {
     blocking(move || update_track_tags(payload)).await
+}
+
+#[tauri::command]
+async fn read_track_notes(track_path: String) -> Result<notes::TrackNotes, String> {
+    blocking(move || notes::read_track_notes(std::path::Path::new(&track_path))).await
+}
+
+#[tauri::command]
+async fn save_note_file(file_path: String, content: String) -> Result<(), String> {
+    blocking(move || notes::save_note_file(std::path::Path::new(&file_path), &content)).await
 }
 
 /// The scanned library outgrows WebKit's ~5 MB localStorage quota, so it lives in a file instead.
@@ -223,6 +234,8 @@ pub fn run() {
             scan_music_folder,
             compute_file_hash,
             save_track_tags,
+            read_track_notes,
+            save_note_file,
             load_library,
             save_library,
             get_default_download_dir,

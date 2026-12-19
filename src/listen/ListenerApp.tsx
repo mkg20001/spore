@@ -1,6 +1,8 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
-import { Disc3, Headphones, Play, Square } from 'lucide-react';
+import { Disc3, Headphones, Mic, Play, Square } from 'lucide-react';
 import { StationHeader } from '../components/StationHeader';
+import { LinerNotesCard } from '../components/LinerNotesCard';
+import { pushSessionHistory, type SessionHistoryEntry } from '../lib/linerNotes';
 import { isLibp2pInvite, shortPeer, type RadioMeta } from '../lib/libp2pRadio';
 import { ConnState, opusUnsupported, Route, startNode, tuneIn } from './radio';
 
@@ -29,6 +31,7 @@ export function ListenerApp() {
   const [route, setRoute] = useState<Route | null>(null);
   const [lost, setLost] = useState(0);
   const [station, setStation] = useState<RadioMeta | null>(null);
+  const [sessionHistory, setSessionHistory] = useState<SessionHistoryEntry[]>([]);
   const [seconds, setSeconds] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [myPeer, setMyPeer] = useState<string | null>(null);
@@ -63,6 +66,7 @@ export function ListenerApp() {
     setRoute(null);
     setLost(0);
     setStation(null);
+    setSessionHistory([]);
     if (audioRef.current) audioRef.current.srcObject = null;
   };
 
@@ -108,6 +112,11 @@ export function ListenerApp() {
 
   const broadcaster = peerOf(invite);
   const live = listening && state === 'connected';
+
+  useEffect(() => {
+    if (!listening || !station) return;
+    setSessionHistory((prev) => pushSessionHistory(prev, station));
+  }, [listening, station]);
 
   return (
     <div className="h-screen flex flex-col bg-neutral-950 text-neutral-100 overflow-hidden font-sans">
@@ -191,7 +200,15 @@ export function ListenerApp() {
           </form>
 
           <div className="bg-neutral-900/90 border border-neutral-800 rounded-xl p-5 shadow-sm">
-            <div className="text-xs font-mono text-neutral-400 uppercase font-semibold mb-4">Now Playing</div>
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <span className="text-xs font-mono text-neutral-400 uppercase font-semibold">Now Playing</span>
+              {live && station?.on_mic && (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-rose-500/20 text-rose-400 border border-rose-500/50 animate-pulse shrink-0">
+                  <Mic className="w-3 h-3" />
+                  DJ ON MIC
+                </span>
+              )}
+            </div>
             <div className="flex flex-col sm:flex-row items-center gap-5">
               <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-lg bg-neutral-800 border border-neutral-700/80 flex items-center justify-center shrink-0 shadow-inner">
                 <Disc3 className={`w-12 h-12 text-cyan-400 ${live ? 'animate-spin' : ''}`} style={{ animationDuration: '4s' }} />
@@ -207,6 +224,13 @@ export function ListenerApp() {
               </div>
             </div>
           </div>
+
+          <LinerNotesCard
+            trackNotes={station?.track_notes}
+            playlistNotes={station?.playlist_notes}
+            folder={station?.folder}
+            history={sessionHistory}
+          />
 
           <p className="text-[11px] font-mono text-neutral-600">
             Runs a libp2p-rtc node in this page

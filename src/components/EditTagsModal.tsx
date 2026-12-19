@@ -1,7 +1,17 @@
-import { useState, FC, FormEvent } from 'react';
-import { X, Tag, Save, Music, Disc, Calendar, Layers, Folder } from 'lucide-react';
-import { invoke } from '@tauri-apps/api/core';
+import { useState, useEffect, FC, FormEvent } from 'react';
+import { X, Tag, Save, Music, Disc, Calendar, Layers, Folder, FileText } from 'lucide-react';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { Track } from '../types';
+import { META_NOTES_MAX } from '../lib/libp2pRadio';
+
+interface TrackNotes {
+  track_notes: string;
+  track_source: string | null;
+  playlist_notes: string;
+  playlist_source: string | null;
+  track_sidecar_path: string;
+  playlist_sidecar_path: string;
+}
 
 interface EditTagsModalProps {
   track: Track | null;
@@ -15,14 +25,42 @@ export const EditTagsModal: FC<EditTagsModalProps> = ({
   onTrackUpdated,
 }) => {
   if (!track) return null;
+  return <EditTagsModalInner key={track.path} track={track} onClose={onClose} onTrackUpdated={onTrackUpdated} />;
+};
 
+const EditTagsModalInner: FC<{
+  track: Track;
+  onClose: () => void;
+  onTrackUpdated: (updatedTrack: Track) => void;
+}> = ({ track, onClose, onTrackUpdated }) => {
   const [title, setTitle] = useState(track.title);
   const [artist, setArtist] = useState(track.artist);
   const [album, setAlbum] = useState(track.album);
   const [genre, setGenre] = useState(track.genre);
   const [year, setYear] = useState(track.year ? track.year.toString() : '');
+  const [description, setDescription] = useState('');
+  const [initialDescription, setInitialDescription] = useState('');
+  const [sidecarPath, setSidecarPath] = useState('');
+  const [noteSource, setNoteSource] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let cancelled = false;
+    invoke<TrackNotes>('read_track_notes', { trackPath: track.path })
+      .then((notes) => {
+        if (cancelled) return;
+        setDescription(notes.track_notes);
+        setInitialDescription(notes.track_notes);
+        setSidecarPath(notes.track_sidecar_path);
+        setNoteSource(notes.track_source);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [track.path]);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -42,6 +80,13 @@ export const EditTagsModal: FC<EditTagsModalProps> = ({
         },
       });
 
+      if (sidecarPath && description !== initialDescription) {
+        await invoke('save_note_file', {
+          filePath: sidecarPath,
+          content: description,
+        });
+      }
+
       onTrackUpdated(updatedTrack);
       onClose();
     } catch (err: unknown) {
@@ -52,9 +97,11 @@ export const EditTagsModal: FC<EditTagsModalProps> = ({
     }
   };
 
+  const sidecarName = sidecarPath.split(/[\\/]/).pop() || `${track.filename}.description`;
+
   return (
     <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 select-none font-mono">
-      <div className="bg-neutral-900 border border-neutral-800 rounded-lg w-full max-w-lg shadow-2xl overflow-hidden flex flex-col">
+      <div className="bg-neutral-900 border border-neutral-800 rounded-lg w-full max-w-lg max-h-[90vh] overflow-y-auto shadow-2xl flex flex-col">
         {/* Modal Header */}
         <div className="p-3 bg-neutral-950 border-b border-neutral-800 flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -150,6 +197,27 @@ export const EditTagsModal: FC<EditTagsModalProps> = ({
                 className="w-full bg-neutral-950 border border-neutral-800 rounded px-3 py-1.5 text-neutral-100 focus:outline-none focus:border-emerald-500 font-mono"
               />
             </div>
+          </div>
+
+          {/* Liner Notes / Track Description */}
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="text-[11px] text-neutral-400 flex items-center gap-1.5">
+                <FileText className="w-3.5 h-3.5 text-cyan-400" />
+                Liner Notes / Track Description
+              </label>
+              <span className="text-[10px] text-neutral-500">{description.length} / {META_NOTES_MAX}</span>
+            </div>
+            <textarea
+              value={description}
+              onChange={(e) => setDescription(e.target.value.slice(0, META_NOTES_MAX))}
+              rows={4}
+              placeholder="History, credits, liner notes… (saved as a sidecar file, audio hash stays unchanged)"
+              className="w-full bg-neutral-950 border border-neutral-800 rounded px-3 py-1.5 text-neutral-100 focus:outline-none focus:border-cyan-500 font-sans leading-relaxed resize-y"
+            />
+            <p className="mt-1 text-[10px] text-neutral-500 font-sans">
+              Saves as <code className="text-cyan-400">{sidecarName}</code>{noteSource ? ` (loaded from ${noteSource})` : ''} — streamed live on Spore Radio. Leave empty to remove.
+            </p>
           </div>
 
           {errorMessage && (

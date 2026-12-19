@@ -22,10 +22,65 @@ export interface RadioMeta {
   genre: string;
   dj_name: string;
   now_playing: string;
+  /** True while the DJ is speaking over the stream via talkover mic. */
+  on_mic?: boolean;
+  /** Relative folder name (e.g. "musicmap/JUMP BLUES") of the track on air. */
+  folder?: string;
+  /** Optional track liner notes (from sidecar .description/.txt/.nfo or embedded tag). */
+  track_notes?: string;
+  /** Optional folder/playlist liner notes. */
+  playlist_notes?: string;
 }
 
-/** Longest string we send per field, so metadata stays far below the 64 KiB header limit. */
+/** Longest string we send per short metadata field. */
 const META_FIELD_MAX = 256;
+/** Longest string we send per liner note field, staying far below the 64 KiB relay header limit. */
+export const META_NOTES_MAX = 6000;
+
+export function normalizeRadioMeta(meta: RadioMeta): RadioMeta {
+  const normalized: RadioMeta = {
+    station_name: String(meta.station_name ?? '').slice(0, META_FIELD_MAX),
+    genre: String(meta.genre ?? '').slice(0, META_FIELD_MAX),
+    dj_name: String(meta.dj_name ?? '').slice(0, META_FIELD_MAX),
+    now_playing: String(meta.now_playing ?? '').slice(0, META_FIELD_MAX),
+  };
+  if (meta.on_mic === true) normalized.on_mic = true;
+  if (typeof meta.folder === 'string' && meta.folder.length > 0) {
+    normalized.folder = meta.folder.slice(0, META_FIELD_MAX);
+  }
+  if (typeof meta.track_notes === 'string' && meta.track_notes.length > 0) {
+    normalized.track_notes = meta.track_notes.slice(0, META_NOTES_MAX);
+  }
+  if (typeof meta.playlist_notes === 'string' && meta.playlist_notes.length > 0) {
+    normalized.playlist_notes = meta.playlist_notes.slice(0, META_NOTES_MAX);
+  }
+  return normalized;
+}
+
+export function parseRadioMetaJson(raw: string): RadioMeta | null {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const field = (k: string, max = META_FIELD_MAX) =>
+      typeof parsed[k] === 'string' ? (parsed[k] as string).slice(0, max) : '';
+    const meta: RadioMeta = {
+      station_name: field('station_name'),
+      genre: field('genre'),
+      dj_name: field('dj_name'),
+      now_playing: field('now_playing'),
+    };
+    if (parsed.on_mic === true) meta.on_mic = true;
+    const folder = field('folder');
+    if (folder) meta.folder = folder;
+    const trackNotes = field('track_notes', META_NOTES_MAX);
+    if (trackNotes) meta.track_notes = trackNotes;
+    const playlistNotes = field('playlist_notes', META_NOTES_MAX);
+    if (playlistNotes) meta.playlist_notes = playlistNotes;
+    return meta;
+  } catch {
+    return null;
+  }
+}
 
 export const encodeAudio = (opus: Uint8Array): Uint8Array => {
   const message = new Uint8Array(1 + opus.length);
@@ -34,10 +89,7 @@ export const encodeAudio = (opus: Uint8Array): Uint8Array => {
 };
 
 export function encodeMeta(meta: RadioMeta): Uint8Array {
-  const trimmed = Object.fromEntries(
-    (['station_name', 'genre', 'dj_name', 'now_playing'] as const).map((k) => [k, String(meta[k] ?? '').slice(0, META_FIELD_MAX)])
-  );
-  const json = new TextEncoder().encode(JSON.stringify(trimmed));
+  const json = new TextEncoder().encode(JSON.stringify(normalizeRadioMeta(meta)));
   const message = new Uint8Array(1 + json.length);
   message[0] = META;
   message.set(json, 1);
@@ -49,13 +101,8 @@ export function parseRadioMessage(message: Uint8Array): { audio: Uint8Array } | 
   if (message.length < 1) return null;
   if (message[0] === 0) return { audio: message.subarray(1) };
   if (message[0] !== META) return null;
-  try {
-    const parsed = JSON.parse(new TextDecoder().decode(message.subarray(1))) as Record<string, unknown>;
-    const field = (k: string) => (typeof parsed[k] === 'string' ? (parsed[k] as string).slice(0, META_FIELD_MAX) : '');
-    return { meta: { station_name: field('station_name'), genre: field('genre'), dj_name: field('dj_name'), now_playing: field('now_playing') } };
-  } catch {
-    return null;
-  }
+  const meta = parseRadioMetaJson(new TextDecoder().decode(message.subarray(1)));
+  return meta ? { meta } : null;
 }
 
 /** Radio invite codes for libp2p mode: one per station, no answer code needed. `v: 2` says the
