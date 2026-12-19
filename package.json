@@ -18,7 +18,8 @@
     "test:rtc-interop": "node scripts/test-rtc-interop.mjs",
     "test:radio-format": "node scripts/test-radio-format.mjs",
     "test:radio-mixer": "node scripts/test-radio-mixer.mjs",
-    "test:liner-notes": "node scripts/test-liner-notes.mjs"
+    "test:liner-notes": "node scripts/test-liner-notes.mjs",
+    "test:radio-tuner": "node scripts/test-radio-tuner.mjs"
   },
   "dependencies": {
     "@freenetorg/freenet-stdlib": "^0.4.0",
