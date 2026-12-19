@@ -20,5 +20,13 @@ nix develop .#e2e -c node e2e/run.mjs --list    # --only a,b · --skip a,b · --
 | radio-relay-fallback | B listens through the relay; the relay dies; B keeps hearing A directly |
 | radio-dj-mic | DJ talkover with the mock microphone: B sees DJ ON MIC, the music ducks and comes back |
 
+## Not covered
+
+- The WebRTC transport (backend "auto"/"webview"/"rust"): every scenario uses libp2p.
+- Radio sources other than the playlist: Mic / Line-In, System Audio (the per-instance PulseAudio would make it
+  testable), Stream URL (needs a local HTTP stream).
+
+Every new feature adds or extends a scenario ([AGENTS.md](../AGENTS.md)).
+
 Isolation, media mocks, the inspector client and how to write a scenario: [.agents/skills/e2e/SKILL.md](../.agents/skills/e2e/SKILL.md).
 CI: `.github/workflows/e2e.yml` (artifacts: logs, page consoles, screenshots).

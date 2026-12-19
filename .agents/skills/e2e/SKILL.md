@@ -32,6 +32,8 @@ console), `shots/`), `summary.md` and `summary.json`. `.e2e/cache/` keeps freene
 
 ## Writing a scenario
 
+Required for every new or changed feature (AGENTS.md): add a scenario or extend the one that covers it.
+
 A file `e2e/scenarios/NN-name.mjs` exporting `{ description, freenet?, relay?, instances?, timeoutMs?, run(run) }`;
 shared steps are in `e2e/lib/spore.mjs` (`setup`, `tab`, `scanMusic`, `startBroadcast`, `listenByLink`,
 `joinByInvite`, `onAir`, `waitHears`). Check outcomes, not that the UI moved: what B hears (`waitHears`: a tone's
