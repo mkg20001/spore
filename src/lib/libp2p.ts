@@ -129,6 +129,8 @@ const decoder = new TextDecoder();
 
 /** How long a relay listener waits before telling the broadcaster it's listening again. */
 const PRESENCE_RETRY_MS = 10_000;
+/** A relayed radio stream that brings no packet for this long is taken as lost (the tuner tries the broadcaster). */
+const RELAY_SILENCE_MS = 8_000;
 
 /** Per-listener radio packet counts, logged when the listener leaves. */
 const radioStats = new WeakMap<RtcChannel, { sent: number; dropped: number }>();
@@ -608,6 +610,7 @@ class Libp2pLink {
     let packets = 0;
     let lost = 0;
     let stalled = false;
+    let lastPacket = Date.now();
     let decoding: Promise<unknown> = Promise.resolve();
     let tuner: TunerState = { kind: 'connecting' };
     // Resolves (or rejects) once the first channel is up, or tuning in ends without one.
@@ -627,6 +630,7 @@ class Libp2pLink {
         if ('meta' in parsed) return station(parsed.meta);
         packet = parsed.audio;
       }
+      lastPacket = Date.now();
       if (packets++ === 0) console.info(`[libp2p] radio: first packet, context ${ctx.state}`);
       decoding = decoding
         .then(() => invoke<ArrayBuffer>('radio_decode', packet))
@@ -729,6 +733,17 @@ class Libp2pLink {
           retry();
         });
     };
+
+    // A relay that dies without a word (its machine gone) leaves the subscription waiting for transport timeouts,
+    // minutes of silence: radio sends a packet every 20 ms, so a relayed stream silent this long counts as lost.
+    const watchdog = setInterval(() => {
+      if (tuning.signal.aborted) return clearInterval(watchdog);
+      if (tuner.kind === 'relayed' && Date.now() - lastPacket > RELAY_SILENCE_MS) {
+        lastPacket = Date.now();
+        dispatch({ type: 'relay_lost', why: `no audio for ${RELAY_SILENCE_MS / 1000} s` });
+      }
+    }, 1000);
+    tuning.signal.addEventListener('abort', () => clearInterval(watchdog));
 
     try {
       await invoke('radio_decode_reset');
