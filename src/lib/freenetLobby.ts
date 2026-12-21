@@ -17,6 +17,7 @@ import { blake3 } from "@noble/hashes/blake3.js";
 import lobbyWasmUrl from "../wasm/lobby_contract.wasm?url";
 import { closeApi, openFreenetSocket, withTimeout, type UpdateNotificationLike } from "./freenetRadio";
 import { getOrCreatePeerId, getStoredUsername } from "./freenetP2p";
+import { notFuture } from "./clockSkew";
 
 // Mirrors lobby-contract/src/lib.rs.
 export interface ChatMessage {
@@ -65,23 +66,20 @@ async function lobbyContract() {
   return { key, code, params };
 }
 
-// shortcut: hides future-dated entries client-side; the contract can't see a clock, so they still take a slot
-// (and a future-dated station pins its peer_id until then).
-const FUTURE_SKEW_MS = 5 * 60_000;
+// shortcut: hides future-dated entries client-side (clockSkew.ts); the contract can't see a clock, so they still take
+// a slot (and a future-dated station pins its peer_id until then). Signed entries would fix that.
 
 /** Messages oldest first. */
 export function lobbyMessages(s: LobbyState): ChatMessage[] {
-  const horizon = Date.now() + FUTURE_SKEW_MS;
+  const now = Date.now();
   return Object.values(s.messages)
-    .filter((m) => m.ts <= horizon)
+    .filter((m) => notFuture(m.ts, now))
     .sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
 }
 
 export function liveStations(s: LobbyState): PublicStation[] {
   const now = Date.now();
-  return Object.values(s.stations).filter(
-    (st) => st.link && now - st.ts < STATION_STALE_MS && st.ts <= now + FUTURE_SKEW_MS
-  );
+  return Object.values(s.stations).filter((st) => st.link && notFuture(st.ts, now) && now - st.ts < STATION_STALE_MS);
 }
 
 class Lobby {
