@@ -65,10 +65,13 @@ async function lobbyContract() {
   return { key, code, params };
 }
 
+// shortcut: hides future-dated entries client-side; the contract can't see a clock, so they still take a slot
+// (and a future-dated station pins its peer_id until then).
+const FUTURE_SKEW_MS = 5 * 60_000;
+
 /** Messages oldest first. */
 export function lobbyMessages(s: LobbyState): ChatMessage[] {
-  // shortcut: hides future-dated messages client-side; the contract can't see a clock, so they still take a slot.
-  const horizon = Date.now() + 5 * 60_000;
+  const horizon = Date.now() + FUTURE_SKEW_MS;
   return Object.values(s.messages)
     .filter((m) => m.ts <= horizon)
     .sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
@@ -76,7 +79,9 @@ export function lobbyMessages(s: LobbyState): ChatMessage[] {
 
 export function liveStations(s: LobbyState): PublicStation[] {
   const now = Date.now();
-  return Object.values(s.stations).filter((st) => st.link && now - st.ts < STATION_STALE_MS);
+  return Object.values(s.stations).filter(
+    (st) => st.link && now - st.ts < STATION_STALE_MS && st.ts <= now + FUTURE_SKEW_MS
+  );
 }
 
 class Lobby {
