@@ -19,6 +19,7 @@ nix develop .#e2e -c node e2e/run.mjs --list    # --only a,b · --skip a,b · --
 | radio-freenet-link | the #lobby "Live radios" listing, the spore:radio: link, now playing and a track change |
 | radio-relay-fallback | B listens through the relay; the relay dies; B keeps hearing A directly |
 | radio-dj-mic | DJ talkover with the mock microphone: B sees DJ ON MIC, the music ducks and comes back |
+| future-timestamps | #lobby messages and "Live radios" listings dated in the future don't show on B; present ones do |
 
 ## Not covered
 

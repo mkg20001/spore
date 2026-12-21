@@ -19,6 +19,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { createPeerConnection, usingLibp2p } from "./rtc";
 import { libp2p } from "./libp2p";
 import { currentP2pCodeHash, resolveP2pContract } from "./contractPointer";
+import { notFuture } from "./clockSkew";
 import p2pWasmUrl from "../wasm/p2p_contract.wasm?url";
 import { SearchResult, Track, relPath } from "../types";
 
@@ -229,10 +230,13 @@ function parseStateBytes(raw?: number[] | Uint8Array | null): SporeP2pState | nu
   if (!raw || raw.length === 0) return null;
   try {
     const parsed = JSON.parse(dec.decode(toU8(raw))) as Partial<SporeP2pState>;
+    const now = Date.now();
+    const keep = <T>(m: Record<string, T> | undefined, ok: (v: T) => boolean) =>
+      Object.fromEntries(Object.entries(m || {}).filter(([, v]) => ok(v)));
     return {
-      peers: parsed.peers || {},
-      signals: parsed.signals || {},
-      catalog: parsed.catalog,
+      peers: keep(parsed.peers, (p) => notFuture(p.ts, now)),
+      signals: keep(parsed.signals, (sig) => notFuture(sig.ts, now) && notFuture(sig.created_at, now)),
+      catalog: parsed.catalog && notFuture(parsed.catalog.ts, now) ? parsed.catalog : undefined,
     };
   } catch {
     return null;

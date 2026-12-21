@@ -19,6 +19,7 @@ import { getStoredFreenetUrl, resolveFreenetWsUrl } from "./freenetP2p";
 import { completeRadioOffer, createRadioOffer, joinRadioOffer, sendRadioMeta } from "./webrtcSignal";
 import { decodeLibp2pInvite, isLibp2pInvite, type RadioMeta } from "./libp2pRadio";
 import { usingLibp2p } from "./rtc";
+import { notFuture } from "./clockSkew";
 
 export interface StationInfo {
   station_name: string;
@@ -137,12 +138,24 @@ export type UpdateNotificationLike = {
   update?: { updateDataType?: number; updateData?: { state?: number[]; delta?: number[] } | null };
 };
 
+/** A room's state without entries dated past our clock (see clockSkew.ts). Throws on bad JSON. */
+function parseRadioState(raw: Uint8Array): RadioRoomState {
+  const s = JSON.parse(dec.decode(raw)) as RadioRoomState;
+  const now = Date.now();
+  return {
+    station: s.station && notFuture(s.station.ts, now) ? s.station : undefined,
+    signals: Object.fromEntries(
+      Object.entries(s.signals ?? {}).filter(([, sig]) => notFuture(sig.ts, now) && notFuture(sig.joined_at, now))
+    ),
+  };
+}
+
 function parseNotificationState(n: UpdateNotificationLike): RadioRoomState | null {
   const u = n.update;
   const raw = u?.updateDataType === 2 ? u.updateData?.delta : u?.updateData?.state;
   if (!raw?.length) return null;
   try {
-    return JSON.parse(dec.decode(Uint8Array.from(raw))) as RadioRoomState;
+    return parseRadioState(Uint8Array.from(raw));
   } catch {
     return null;
   }
@@ -352,7 +365,7 @@ export class FreenetRadioBroadcaster {
         .get(new GetRequest(this.key, false, true))
         .then((r) => {
           if (r.state.length) {
-            const parsed = JSON.parse(dec.decode(toU8(r.state))) as RadioRoomState;
+            const parsed = parseRadioState(toU8(r.state));
             void handleState(parsed);
           }
         })
@@ -600,7 +613,7 @@ export class FreenetRadioListener {
     try {
       const getRes = await withTimeout(this.api.get(new GetRequest(key, true, true)), "Find radio station");
       if (getRes.state.length) {
-        const parsed = JSON.parse(dec.decode(toU8(getRes.state))) as RadioRoomState;
+        const parsed = parseRadioState(toU8(getRes.state));
         handleState(parsed);
       }
     } catch {
@@ -635,7 +648,7 @@ export class FreenetRadioListener {
         .get(new GetRequest(key, false, true))
         .then((r) => {
           if (r.state.length) {
-            const parsed = JSON.parse(dec.decode(toU8(r.state))) as RadioRoomState;
+            const parsed = parseRadioState(toU8(r.state));
             handleState(parsed);
           }
         })

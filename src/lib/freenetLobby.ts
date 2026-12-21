@@ -17,6 +17,7 @@ import { blake3 } from "@noble/hashes/blake3.js";
 import lobbyWasmUrl from "../wasm/lobby_contract.wasm?url";
 import { closeApi, openFreenetSocket, withTimeout, type UpdateNotificationLike } from "./freenetRadio";
 import { getOrCreatePeerId, getStoredUsername } from "./freenetP2p";
+import { notFuture } from "./clockSkew";
 
 // Mirrors lobby-contract/src/lib.rs.
 export interface ChatMessage {
@@ -68,15 +69,15 @@ async function lobbyContract() {
 /** Messages oldest first. */
 export function lobbyMessages(s: LobbyState): ChatMessage[] {
   // shortcut: hides future-dated messages client-side; the contract can't see a clock, so they still take a slot.
-  const horizon = Date.now() + 5 * 60_000;
+  const now = Date.now();
   return Object.values(s.messages)
-    .filter((m) => m.ts <= horizon)
+    .filter((m) => notFuture(m.ts, now))
     .sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
 }
 
 export function liveStations(s: LobbyState): PublicStation[] {
   const now = Date.now();
-  return Object.values(s.stations).filter((st) => st.link && now - st.ts < STATION_STALE_MS);
+  return Object.values(s.stations).filter((st) => st.link && notFuture(st.ts, now) && now - st.ts < STATION_STALE_MS);
 }
 
 class Lobby {
