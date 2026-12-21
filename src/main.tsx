@@ -15,7 +15,8 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
 void invoke<boolean>("e2e_mode")
   .then(async (on) => {
     if (!on) return;
-    const [{ libp2p }, { lobby }] = await Promise.all([import("./lib/libp2p"), import("./lib/freenetLobby")]);
+    const { libp2p } = await import("./lib/libp2p");
+    const { lobby } = await import("./lib/freenetLobby");
     (window as unknown as { __sporeE2E: unknown }).__sporeE2E = { libp2p, lobby };
   })
   .catch(() => {});

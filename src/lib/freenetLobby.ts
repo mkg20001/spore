@@ -66,9 +66,11 @@ async function lobbyContract() {
   return { key, code, params };
 }
 
+// shortcut: hides future-dated entries client-side (clockSkew.ts); the contract can't see a clock, so they still take
+// a slot (and a future-dated station pins its peer_id until then). Signed entries would fix that.
+
 /** Messages oldest first. */
 export function lobbyMessages(s: LobbyState): ChatMessage[] {
-  // shortcut: hides future-dated messages client-side; the contract can't see a clock, so they still take a slot.
   const now = Date.now();
   return Object.values(s.messages)
     .filter((m) => notFuture(m.ts, now))
