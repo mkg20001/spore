@@ -871,15 +871,11 @@ export class FreenetP2pNode {
           continue;
         }
 
-        const chunkVec = await invoke<number[]>("read_file_chunk", {
-          filePath: track.path,
-          offset,
-          length: CHUNK_SIZE,
-        });
+        const chunkU8 = new Uint8Array(
+          await invoke<ArrayBuffer>("read_file_chunk", { filePath: track.path, offset, length: CHUNK_SIZE })
+        );
+        if (chunkU8.byteLength === 0) break;
 
-        if (chunkVec.length === 0) break;
-
-        const chunkU8 = new Uint8Array(chunkVec);
         dc.send(encodeChunkFrame(transferId, offset, chunkU8));
         offset += chunkU8.byteLength;
 
@@ -917,12 +913,14 @@ export class FreenetP2pNode {
     if (dl.cancelled) return;
     const { transferId } = dl;
     try {
-      await invoke("write_file_chunk", {
-        destDir: dl.destDir,
-        filename: relPath(dl.track),
-        offset,
-        data: Array.from(chunk),
-      });
+      // Raw bytes, `u32 BE head length | JSON head | chunk`: as an argument the chunk would go as
+      // a JSON array of numbers, several times its size and slow to build and parse.
+      const head = new TextEncoder().encode(JSON.stringify({ destDir: dl.destDir, filename: relPath(dl.track), offset }));
+      const body = new Uint8Array(4 + head.byteLength + chunk.byteLength);
+      new DataView(body.buffer).setUint32(0, head.byteLength);
+      body.set(head, 4);
+      body.set(chunk, 4 + head.byteLength);
+      await invoke("write_file_chunk", body);
 
       dl.receivedBytes = Math.max(dl.receivedBytes, offset + chunk.byteLength);
       const now = performance.now();

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use tauri::Manager;
 use transfers::{
     cancel_download_part as cancel_part_impl, default_download_dir, finalize_download as finalize_impl,
-    read_file_chunk as read_chunk_impl, write_file_chunk as write_chunk_impl,
+    read_file_chunk as read_chunk_impl, split_chunk_request, write_file_chunk as write_chunk_impl,
 };
 
 /// Runs file-hashing work on the blocking thread pool so it never stalls the main (UI) thread.
@@ -94,18 +94,18 @@ fn get_default_download_dir() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn read_file_chunk(file_path: String, offset: u64, length: usize) -> Result<Vec<u8>, String> {
-    read_chunk_impl(&file_path, offset, length)
+fn read_file_chunk(file_path: String, offset: u64, length: usize) -> Result<tauri::ipc::Response, String> {
+    // Raw bytes (an ArrayBuffer in the page): a Vec<u8> would go as a JSON array of numbers.
+    read_chunk_impl(&file_path, offset, length).map(tauri::ipc::Response::new)
 }
 
 #[tauri::command]
-fn write_file_chunk(
-    dest_dir: String,
-    filename: String,
-    offset: u64,
-    data: Vec<u8>,
-) -> Result<String, String> {
-    write_chunk_impl(&dest_dir, &filename, offset, &data)
+fn write_file_chunk(request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
+        return Err("write_file_chunk takes a binary body".into());
+    };
+    let (to, data) = split_chunk_request(body)?;
+    write_chunk_impl(&to.dest_dir, &to.filename, to.offset, data)
 }
 
 #[tauri::command]
