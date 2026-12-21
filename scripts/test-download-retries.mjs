@@ -8,6 +8,9 @@ const realSetTimeout = globalThis.setTimeout;
 
 const invokes = [];
 let invokeImpl = async () => undefined;
+// rtc.ts reads the backend choice from localStorage at import time.
+const store = new Map();
+globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
 globalThis.window = { __TAURI_INTERNALS__: { invoke: (cmd, args) => { invokes.push(cmd); return invokeImpl(cmd, args); } } };
 
 const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom', logLevel: 'error' });
@@ -115,6 +118,26 @@ function setup({ connectFailures = 0 } = {}) {
   const { node, sent, callbacks } = setup();
   await node.startDownload('t7', 'peer', track, '/dl', callbacks, 650);
   assert.equal(sent[0].offset, 650);
+}
+
+// 8. Cancel while a chunk write is in flight: the .part is removed only after that write, so it can't come back.
+{
+  const { node, callbacks } = setup();
+  await node.startDownload('t8', 'peer', track, '/dl', callbacks);
+  const log = [];
+  invokeImpl = async (cmd) => {
+    if (cmd === 'write_file_chunk') await new Promise((r) => realSetTimeout(r, 30));
+    log.push(cmd);
+  };
+  const frame = new ArrayBuffer(72 + 100);
+  new Uint8Array(frame).set(new TextEncoder().encode('t8'));
+  const written = node.handleBinaryChunk(frame);
+  await new Promise((r) => realSetTimeout(r, 5)); // the write is now on its way to disk
+  node.cancelDownload('t8', undefined, '/dl', 'a.flac');
+  await written;
+  await until(() => log.length === 2);
+  invokeImpl = async () => undefined;
+  assert.deepEqual(log, ['write_file_chunk', 'cancel_download_part']);
 }
 
 console.log('all retry checks passed');

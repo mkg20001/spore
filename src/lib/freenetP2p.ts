@@ -1125,7 +1125,10 @@ export class FreenetP2pNode {
       }
     }
     if (destDir && filename) {
-      void invoke("cancel_download_part", { destDir, filename }).catch(() => {});
+      // After the in-flight write, or it could recreate the .part we just removed.
+      void (dl?.writing ?? Promise.resolve())
+        .then(() => invoke("cancel_download_part", { destDir, filename }))
+        .catch(() => {});
     }
   }
 }
