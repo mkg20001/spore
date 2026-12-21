@@ -16,6 +16,7 @@ void invoke<boolean>("e2e_mode")
   .then(async (on) => {
     if (!on) return;
     const { libp2p } = await import("./lib/libp2p");
-    (window as unknown as { __sporeE2E: unknown }).__sporeE2E = { libp2p };
+    const { lobby } = await import("./lib/freenetLobby");
+    (window as unknown as { __sporeE2E: unknown }).__sporeE2E = { libp2p, lobby };
   })
   .catch(() => {});
