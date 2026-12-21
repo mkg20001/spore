@@ -529,6 +529,8 @@ interface ActiveDownload {
   receivedBytes: number;
   lastTickTime: number;
   lastTickBytes: number;
+  /** Settles when every chunk received so far is on disk. */
+  writing: Promise<void>;
   paused: boolean;
   cancelled: boolean;
   callbacks: DownloadCallbacks;
@@ -787,6 +789,8 @@ export class FreenetP2pNode {
       }
     };
 
+    // A chunk's promise is returned: over libp2p the peer sends the next ones only as these are
+    // written, instead of as fast as the network takes them (they'd pile up in memory).
     dc.onmessage = (ev) => {
       if (typeof ev.data === "string") {
         try {
@@ -800,7 +804,7 @@ export class FreenetP2pNode {
           void this.handleControlMessage(remotePeerId, dc, msg);
         } catch {}
       } else if (ev.data instanceof ArrayBuffer) {
-        this.handleBinaryChunk(ev.data);
+        return this.handleBinaryChunk(ev.data);
       }
     };
   }
@@ -822,9 +826,9 @@ export class FreenetP2pNode {
     } else if (msg.type === "file_done" && msg.transferId) {
       const dl = this.activeDownloads.get(msg.transferId);
       if (!dl || dl.cancelled) return;
-      await dl.writes;
-      // A write failed (retry scheduled) or the download was cancelled/replaced meanwhile.
-      if (dl.cancelled || dl.retryTimer || this.activeDownloads.get(msg.transferId) !== dl) return;
+      // The last chunks may still be on their way to disk: hashed without them, the file is "corrupt".
+      await dl.writing;
+      if (dl.cancelled) return;
       try {
         const finalPath = await invoke<string>("finalize_download", {
           destDir: dl.destDir,
@@ -870,13 +874,8 @@ export class FreenetP2pNode {
         }
 
         const chunkU8 = new Uint8Array(
-          await invoke<ArrayBuffer>("read_file_chunk", {
-            filePath: track.path,
-            offset,
-            length: CHUNK_SIZE,
-          })
+          await invoke<ArrayBuffer>("read_file_chunk", { filePath: track.path, offset, length: CHUNK_SIZE })
         );
-
         if (chunkU8.byteLength === 0) break;
 
         dc.send(encodeChunkFrame(transferId, offset, chunkU8));
@@ -904,23 +903,26 @@ export class FreenetP2pNode {
     }
   }
 
-  private handleBinaryChunk(buf: ArrayBuffer) {
+  /** Writes a chunk after the ones before it; the promise settles when it's on disk. */
+  private handleBinaryChunk(buf: ArrayBuffer): Promise<void> | undefined {
     const { transferId, offset, chunk } = decodeChunkFrame(buf);
     const dl = this.activeDownloads.get(transferId);
     if (!dl || dl.cancelled) return;
-    dl.writes = dl.writes.then(() => this.writeChunk(dl, offset, chunk));
+    return (dl.writing = dl.writing.then(() => this.writeChunk(dl, offset, chunk)));
   }
 
   private async writeChunk(dl: ActiveDownload, offset: number, chunk: Uint8Array) {
-    if (dl.cancelled || this.activeDownloads.get(dl.transferId) !== dl) return;
+    if (dl.cancelled) return;
     const { transferId } = dl;
     try {
-      // Raw body + metadata header: no JSON number[] round trip for the bytes.
-      await invoke("write_file_chunk", chunk, {
-        headers: {
-          "Spore-Chunk": encodeURIComponent(JSON.stringify({ destDir: dl.destDir, filename: relPath(dl.track), offset })),
-        },
-      });
+      // Raw bytes, `u32 BE head length | JSON head | chunk`: as an argument the chunk would go as
+      // a JSON array of numbers, several times its size and slow to build and parse.
+      const head = new TextEncoder().encode(JSON.stringify({ destDir: dl.destDir, filename: relPath(dl.track), offset }));
+      const body = new Uint8Array(4 + head.byteLength + chunk.byteLength);
+      new DataView(body.buffer).setUint32(0, head.byteLength);
+      body.set(head, 4);
+      body.set(chunk, 4 + head.byteLength);
+      await invoke("write_file_chunk", body);
 
       dl.receivedBytes = Math.max(dl.receivedBytes, offset + chunk.byteLength);
       const now = performance.now();
@@ -1047,6 +1049,7 @@ export class FreenetP2pNode {
       receivedBytes: resumeFrom,
       lastTickTime: performance.now(),
       lastTickBytes: resumeFrom,
+      writing: Promise.resolve(),
       paused: false,
       cancelled: false,
       callbacks,

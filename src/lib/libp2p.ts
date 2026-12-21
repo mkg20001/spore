@@ -356,7 +356,8 @@ class Libp2pLink {
       const bytes = (e as CustomEvent<Uint8Array>).detail;
       if (!bytes.length) return console.warn(`[libp2p] dropping a message without a type byte from ${channel.peer}`);
       const payload = bytes.slice(1);
-      dc.deliver(bytes[0] === 1 ? decoder.decode(payload) : payload.buffer);
+      const handled = dc.deliver(bytes[0] === 1 ? decoder.decode(payload) : payload.buffer);
+      if (handled instanceof Promise) channel.hold(handled);
     });
     // The peer is done with it: so are we (data channels don't half-close).
     channel.addEventListener('eof', () => channel.close());

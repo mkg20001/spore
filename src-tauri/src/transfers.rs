@@ -76,6 +76,26 @@ pub fn read_file_chunk(file_path: &str, offset: u64, length: usize) -> Result<Ve
     Ok(buf)
 }
 
+/// Where a chunk goes: the JSON head of a `write_file_chunk` request.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChunkTarget {
+    pub dest_dir: String,
+    pub filename: String,
+    pub offset: u64,
+}
+
+/// Splits a `write_file_chunk` body, `u32 BE head length | JSON head | chunk`: the chunk travels as
+/// raw bytes instead of a JSON array of numbers.
+pub fn split_chunk_request(body: &[u8]) -> Result<(ChunkTarget, &[u8]), String> {
+    let (len, rest) = body.split_first_chunk::<4>().ok_or("chunk request too short")?;
+    let (head, data) = rest
+        .split_at_checked(u32::from_be_bytes(*len) as usize)
+        .ok_or("chunk request shorter than its head")?;
+    let target = serde_json::from_slice(head).map_err(|e| format!("bad chunk request head: {e}"))?;
+    Ok((target, data))
+}
+
 pub fn write_file_chunk(
     dest_dir: &str,
     filename: &str,
@@ -189,11 +209,16 @@ mod tests {
     }
 
     #[test]
-    fn percent_decode_matches_encode_uri_component() {
-        // encodeURIComponent('{"filename":"Björk/Jóga 100%.flac"}')
-        let enc = "%7B%22filename%22%3A%22Bj%C3%B6rk%2FJ%C3%B3ga%20100%25.flac%22%7D";
-        assert_eq!(String::from_utf8(percent_decode(enc)).unwrap(), r#"{"filename":"Björk/Jóga 100%.flac"}"#);
-        assert_eq!(percent_decode("50%"), b"50%");
-        assert_eq!(percent_decode("%zz%4"), b"%zz%4");
+    fn chunk_request_splits_into_head_and_bytes() {
+        let head = br#"{"destDir":"/d","filename":"a/b.opus","offset":65536}"#;
+        let mut body = (head.len() as u32).to_be_bytes().to_vec();
+        body.extend_from_slice(head);
+        body.extend_from_slice(&[0, 255, 7]);
+        let (to, data) = split_chunk_request(&body).unwrap();
+        assert_eq!((to.dest_dir.as_str(), to.filename.as_str(), to.offset), ("/d", "a/b.opus", 65536));
+        assert_eq!(data, [0, 255, 7]);
+        // A head length past the end, and no room for one.
+        assert!(split_chunk_request(&[0, 0, 0, 9, b'{']).is_err());
+        assert!(split_chunk_request(&[0, 0]).is_err());
     }
 }

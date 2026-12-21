@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use tauri::Manager;
 use transfers::{
     cancel_download_part as cancel_part_impl, default_download_dir, finalize_download as finalize_impl,
-    read_file_chunk as read_chunk_impl, write_file_chunk as write_chunk_impl,
+    read_file_chunk as read_chunk_impl, split_chunk_request, write_file_chunk as write_chunk_impl,
 };
 
 /// Runs file-hashing work on the blocking thread pool so it never stalls the main (UI) thread.
@@ -95,36 +95,18 @@ fn get_default_download_dir() -> Result<String, String> {
 
 /// Raw bytes back to the page (an ArrayBuffer), not a JSON number array.
 #[tauri::command]
-async fn read_file_chunk(file_path: String, offset: u64, length: usize) -> Result<tauri::ipc::Response, String> {
-    blocking(move || read_chunk_impl(&file_path, offset, length))
-        .await
-        .map(tauri::ipc::Response::new)
+fn read_file_chunk(file_path: String, offset: u64, length: usize) -> Result<tauri::ipc::Response, String> {
+    // Raw bytes (an ArrayBuffer in the page): a Vec<u8> would go as a JSON array of numbers.
+    read_chunk_impl(&file_path, offset, length).map(tauri::ipc::Response::new)
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ChunkTarget {
-    dest_dir: String,
-    filename: String,
-    offset: u64,
-}
-
-/// Body: the chunk's raw bytes. `Spore-Chunk` header: URI-encoded JSON `{destDir, filename, offset}`
-/// (header values must be ASCII and paths need not be).
 #[tauri::command]
-async fn write_file_chunk(request: tauri::ipc::Request<'_>) -> Result<String, String> {
-    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
-        return Err("write_file_chunk expects raw bytes".to_string());
+fn write_file_chunk(request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
+        return Err("write_file_chunk takes a binary body".into());
     };
-    let header = request
-        .headers()
-        .get("Spore-Chunk")
-        .and_then(|v| v.to_str().ok())
-        .ok_or("write_file_chunk: missing Spore-Chunk header")?;
-    let target: ChunkTarget = serde_json::from_slice(&transfers::percent_decode(header))
-        .map_err(|e| format!("write_file_chunk: bad Spore-Chunk header: {}", e))?;
-    let data = data.clone();
-    blocking(move || write_chunk_impl(&target.dest_dir, &target.filename, target.offset, &data)).await
+    let (to, data) = split_chunk_request(body)?;
+    write_chunk_impl(&to.dest_dir, &to.filename, to.offset, data)
 }
 
 #[tauri::command]
