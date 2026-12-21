@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Radio } from 'lucide-react';
 import { getLibp2pSettings, libp2p, Reachability } from '../lib/libp2p';
 import { usingLibp2p } from '../lib/rtc';
+import { useFreenetOnline } from '../lib/useFreenetOnline';
 
 const POLL_MS = 5000;
 
@@ -44,6 +45,7 @@ function useReachability(enabled: boolean): { reachability: Reachability; error:
 
 /** The header's network line: Freenet, and libp2p-rtc with its reachability in libp2p mode. */
 export function NetworkStatus() {
+  const freenetOnline = useFreenetOnline();
   const libp2pMode = usingLibp2p();
   const { reachability, error } = useReachability(libp2pMode);
   const settings = getLibp2pSettings();
@@ -52,11 +54,13 @@ export function NetworkStatus() {
   // A local node's grant may lack `status`: then say why it shows red.
   const state = error ? `status unavailable (${error})` : REACHABILITY[reachability].title;
   const title = `libp2p-rtc, ${local ? `local node ${settings.localNodeUrl}` : 'built-in node'}: ${state}`;
+  const freenetTitle = `Freenet: ${freenetOnline === null ? 'connecting' : freenetOnline ? 'connected' : 'not running'}`;
+  const freenetColor = freenetOnline === null ? 'text-neutral-400' : freenetOnline ? 'text-emerald-400' : 'text-rose-500';
   return (
     <>
-      <div className="flex items-center gap-1.5 text-neutral-400">
-        <Radio className="w-3 h-3 text-emerald-400 animate-pulse" />
-        <b className="text-[11px] text-emerald-400">Freenet</b>
+      <div className="flex items-center gap-1.5" title={freenetTitle} aria-label={freenetTitle}>
+        <Radio className={`w-3 h-3 ${freenetOnline ? 'animate-pulse' : ''} ${freenetColor}`} />
+        <b className={`text-[11px] ${freenetColor}`}>Freenet</b>
       </div>
       {libp2pMode && (
         <div className="flex items-center gap-1.5" title={title} aria-label={title}>

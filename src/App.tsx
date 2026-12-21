@@ -10,6 +10,7 @@ import { MySharesView } from './components/MySharesView';
 import { RadioView } from './components/RadioView';
 import { ListenView } from './components/ListenView';
 import { NetworkStatus } from './components/NetworkStatus';
+import { FreenetOfflineBanner } from './components/FreenetOfflineBanner';
 import { ChatView } from './components/ChatView';
 import { useChatAlerts } from './lib/useChatAlerts';
 import { AudioPlayerBar } from './components/AudioPlayerBar';
@@ -542,6 +543,8 @@ export function App() {
           </div>
         </div>
       </header>
+
+      <FreenetOfflineBanner />
 
       {/* Main Tab Viewport */}
       <main className="flex-1 overflow-y-auto relative flex flex-col">

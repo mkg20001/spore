@@ -152,10 +152,23 @@ async function startPulse(base, runtime) {
   throw new HarnessError(`PulseAudio didn't start (${path.join(base, "pulse.log")})`);
 }
 
-/** Starts `freenet local` with all its state in `dir`; resolves to `{ child, port, wsUrl }` once its API listens. */
+/**
+ * Starts `freenet local` with all its state in `dir`; resolves once its API listens to `{ child, port, wsUrl, stop,
+ * start }` (`stop` and `start` take the node down and bring it back on the same port).
+ */
 async function startFreenet(dir, log) {
   const bin = await freenetBinary(log);
   const port = await freePort();
+  const node = { child: null, port, wsUrl: `ws://127.0.0.1:${port}/v1/contract/command` };
+  node.stop = () => stopChild(node.child);
+  node.start = async () => {
+    node.child = await spawnFreenet(bin, dir, port, log);
+  };
+  await node.start();
+  return node;
+}
+
+async function spawnFreenet(bin, dir, port, log) {
   for (const d of ["data", "config", "logs"]) fs.mkdirSync(path.join(dir, d), { recursive: true });
   const out = fs.openSync(path.join(dir, "freenet.log"), "a");
   const child = spawn(
@@ -165,7 +178,7 @@ async function startFreenet(dir, log) {
   );
   await waitPort(port, 60_000, "the Freenet testnet node");
   log(`freenet testnet on 127.0.0.1:${port} (pid ${child.pid})`);
-  return { child, port, wsUrl: `ws://127.0.0.1:${port}/v1/contract/command` };
+  return child;
 }
 
 /** A bootstrap address nothing answers (port 1 on loopback), with a well-formed PeerId. */
@@ -240,7 +253,7 @@ export async function startRun({ names = ["a", "b"], freenet = false, relay = fa
     const rtcNode = await rtcNodeBinary(log);
     if (freenet) {
       run.freenet = await startFreenet(path.join(dir, "freenet"), log);
-      stoppers.push(() => stopChild(run.freenet.child));
+      stoppers.push(() => run.freenet.stop());
     }
     if (relay) {
       run.relay = await startRelay(path.join(dir, "relay"), log);

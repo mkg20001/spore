@@ -89,7 +89,10 @@ class Lobby {
   private key: ContractKey | null = null;
   private connecting: Promise<void> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
   status: "offline" | "connecting" | "online" = "offline";
+  /** Whether the Freenet node answers; null until the first attempt ends. Unlike `status`, retries don't change it. */
+  nodeOnline: boolean | null = null;
 
   /** Calls `fn` with every state change; connects on first use. */
   subscribe(fn: (s: LobbyState) => void): () => void {
@@ -156,7 +159,8 @@ class Lobby {
     this.listeners.forEach((fn) => fn(this.state));
   }
 
-  private connect(): Promise<void> {
+  /** Connects unless connected or already trying; rejects if the node can't be reached. */
+  connect(): Promise<void> {
     if (this.api) return Promise.resolve();
     this.connecting ??= this.open().finally(() => (this.connecting = null));
     return this.connecting;
@@ -167,6 +171,10 @@ class Lobby {
     const { key, code, params } = await lobbyContract();
     const keyStr = key.encode();
     let api: FreenetWsApi;
+    let dropped: Error | null = null;
+    let lost!: (err: Error) => void;
+    const closed = new Promise<never>((_, reject) => (lost = reject));
+    closed.catch(() => {}); // only the put below waits for it
     try {
       api = await openFreenetSocket(
         (n: UpdateNotificationLike) => {
@@ -179,13 +187,18 @@ class Lobby {
             // ignore malformed notification
           }
         },
-        () => this.drop()
+        (err) => {
+          dropped = err;
+          lost(err);
+          if (this.api) this.drop();
+        }
       );
     } catch (e) {
-      this.status = "offline";
-      if (this.listeners.size) setTimeout(() => void this.connect().catch(() => {}), RECONNECT_MS);
+      this.drop();
       throw e;
     }
+    this.nodeOnline = true;
+    this.emit();
 
     const contract = new WasmContractV1(
       new ContractCodeT(asBytes(code), asBytes(key.codePart() ?? new Uint8Array())),
@@ -194,12 +207,14 @@ class Lobby {
     );
     try {
       const initial = enc.encode(JSON.stringify({ messages: {}, stations: {} }));
-      await withTimeout(
-        api.put(new PutRequest(new ContractContainer(ContractType.WasmContractV1, contract), asBytes(initial), new RelatedContractsT(), true)),
-        "Publish lobby"
-      );
+      const put = api.put(new PutRequest(new ContractContainer(ContractType.WasmContractV1, contract), asBytes(initial), new RelatedContractsT(), true));
+      await withTimeout(Promise.race([put, closed]), "Publish lobby");
     } catch {
       // Already on the network: the get below subscribes.
+    }
+    if (dropped) {
+      this.drop();
+      throw dropped;
     }
     this.api = api;
     this.key = key;
@@ -220,6 +235,12 @@ class Lobby {
     }
   }
 
+  /** Tells listeners about a status change (a new state object, so React re-renders). */
+  private emit() {
+    this.state = { ...this.state };
+    this.listeners.forEach((fn) => fn(this.state));
+  }
+
   private drop() {
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.pollTimer = null;
@@ -227,9 +248,10 @@ class Lobby {
     this.api = null;
     this.key = null;
     this.status = "offline";
-    this.state = { ...this.state }; // new object so React re-renders the status
-    this.listeners.forEach((fn) => fn(this.state));
-    if (this.listeners.size) setTimeout(() => void this.connect().catch(() => {}), RECONNECT_MS);
+    this.nodeOnline = false;
+    this.emit();
+    clearTimeout(this.retryTimer); // one retry pending, however many attempts failed
+    if (this.listeners.size) this.retryTimer = setTimeout(() => void this.connect().catch(() => {}), RECONNECT_MS);
   }
 }
 

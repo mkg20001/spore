@@ -20,6 +20,7 @@ nix develop .#e2e -c node e2e/run.mjs --list    # --only a,b · --skip a,b · --
 | radio-relay-fallback | B listens through the relay; the relay dies; B keeps hearing A directly |
 | radio-dj-mic | DJ talkover with the mock microphone: B sees DJ ON MIC, the music ducks and comes back |
 | lobby-future-station | a #lobby station dated a year ahead stays out of B's "Live radios" |
+| freenet-offline-banner | the node stops: "Freenet is not running" with a working install link and "Check again", also after a restart of the app; the node returns: the banner goes and chat works |
 
 ## Not covered
 
