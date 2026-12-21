@@ -371,7 +371,8 @@ export class RustDataChannel extends EventTarget {
   bufferedAmount = 0;
   onopen: ((ev: Event) => void) | null = null;
   onclose: ((ev: Event) => void) | null = null;
-  onmessage: ((ev: MessageEvent) => void) | null = null;
+  /** May return a promise: the libp2p transport makes the peer wait until it settles. */
+  onmessage: ((ev: MessageEvent) => unknown) | null = null;
 
   private id: number | null = null;
   /** Sends go out one at a time so they reach Rust in order. */
@@ -423,9 +424,11 @@ export class RustDataChannel extends EventTarget {
     this.dispatchEvent(ev);
   }
 
-  deliver(data: string | ArrayBuffer) {
+  /** Returns what `onmessage` did. */
+  deliver(data: string | ArrayBuffer): unknown {
     const ev = new MessageEvent('message', { data });
-    this.onmessage?.(ev);
+    const handled = this.onmessage?.(ev);
     this.dispatchEvent(ev);
+    return handled;
   }
 }

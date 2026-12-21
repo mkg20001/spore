@@ -529,6 +529,8 @@ interface ActiveDownload {
   receivedBytes: number;
   lastTickTime: number;
   lastTickBytes: number;
+  /** Settles when every chunk received so far is on disk. */
+  writing: Promise<void>;
   paused: boolean;
   cancelled: boolean;
   callbacks: DownloadCallbacks;
@@ -785,6 +787,8 @@ export class FreenetP2pNode {
       }
     };
 
+    // A chunk's promise is returned: over libp2p the peer sends the next ones only as these are
+    // written, instead of as fast as the network takes them (they'd pile up in memory).
     dc.onmessage = (ev) => {
       if (typeof ev.data === "string") {
         try {
@@ -798,7 +802,7 @@ export class FreenetP2pNode {
           void this.handleControlMessage(remotePeerId, dc, msg);
         } catch {}
       } else if (ev.data instanceof ArrayBuffer) {
-        void this.handleBinaryChunk(ev.data);
+        return this.handleBinaryChunk(ev.data);
       }
     };
   }
@@ -820,6 +824,9 @@ export class FreenetP2pNode {
     } else if (msg.type === "file_done" && msg.transferId) {
       const dl = this.activeDownloads.get(msg.transferId);
       if (!dl || dl.cancelled) return;
+      // The last chunks may still be on their way to disk: hashed without them, the file is "corrupt".
+      await dl.writing;
+      if (dl.cancelled) return;
       try {
         const finalPath = await invoke<string>("finalize_download", {
           destDir: dl.destDir,
@@ -898,11 +905,17 @@ export class FreenetP2pNode {
     }
   }
 
-  private async handleBinaryChunk(buf: ArrayBuffer) {
+  /** Writes a chunk after the ones before it; the promise settles when it's on disk. */
+  private handleBinaryChunk(buf: ArrayBuffer): Promise<void> | undefined {
     const { transferId, offset, chunk } = decodeChunkFrame(buf);
     const dl = this.activeDownloads.get(transferId);
     if (!dl || dl.cancelled) return;
+    return (dl.writing = dl.writing.then(() => this.writeChunk(dl, offset, chunk)));
+  }
 
+  private async writeChunk(dl: ActiveDownload, offset: number, chunk: Uint8Array) {
+    if (dl.cancelled) return;
+    const { transferId } = dl;
     try {
       await invoke("write_file_chunk", {
         destDir: dl.destDir,
@@ -1036,6 +1049,7 @@ export class FreenetP2pNode {
       receivedBytes: resumeFrom,
       lastTickTime: performance.now(),
       lastTickBytes: resumeFrom,
+      writing: Promise.resolve(),
       paused: false,
       cancelled: false,
       callbacks,
