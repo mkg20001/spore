@@ -44,6 +44,26 @@ pub fn default_download_dir() -> Result<String, String> {
     Ok("SporeDownloads".to_string())
 }
 
+/// Decodes `encodeURIComponent` output (`%XX` escapes); anything malformed is kept as is.
+pub fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
 pub fn read_file_chunk(file_path: &str, offset: u64, length: usize) -> Result<Vec<u8>, String> {
     let mut file = File::open(file_path).map_err(|e| format!("Failed to open file: {}", e))?;
     file.seek(SeekFrom::Start(offset))
@@ -166,5 +186,14 @@ mod tests {
         ] {
             assert_eq!(sanitize_path(input), want.split('/').collect::<PathBuf>(), "{input}");
         }
+    }
+
+    #[test]
+    fn percent_decode_matches_encode_uri_component() {
+        // encodeURIComponent('{"filename":"Björk/Jóga 100%.flac"}')
+        let enc = "%7B%22filename%22%3A%22Bj%C3%B6rk%2FJ%C3%B3ga%20100%25.flac%22%7D";
+        assert_eq!(String::from_utf8(percent_decode(enc)).unwrap(), r#"{"filename":"Björk/Jóga 100%.flac"}"#);
+        assert_eq!(percent_decode("50%"), b"50%");
+        assert_eq!(percent_decode("%zz%4"), b"%zz%4");
     }
 }

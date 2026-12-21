@@ -8,7 +8,9 @@ const realSetTimeout = globalThis.setTimeout;
 
 const invokes = [];
 let invokeImpl = async () => undefined;
-globalThis.window = { __TAURI_INTERNALS__: { invoke: (cmd, args) => { invokes.push(cmd); return invokeImpl(cmd, args); } } };
+const store = new Map();
+globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
+globalThis.window = { __TAURI_INTERNALS__: { invoke: (cmd, args, opts) => { invokes.push(cmd); return invokeImpl(cmd, args, opts); } } };
 
 const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom', logLevel: 'error' });
 const { FreenetP2pNode, MAX_DOWNLOAD_RETRIES } = await vite.ssrLoadModule('/src/lib/freenetP2p.ts');
@@ -115,6 +117,37 @@ function setup({ connectFailures = 0 } = {}) {
   const { node, sent, callbacks } = setup();
   await node.startDownload('t7', 'peer', track, '/dl', callbacks, 650);
   assert.equal(sent[0].offset, 650);
+}
+
+// 8. file_done arrives while chunk writes are still in flight: writes land in order, finalize only after the last.
+{
+  const { node, events, callbacks } = setup();
+  await node.startDownload('t8', 'peer', track, '/dl', callbacks);
+  const log = [];
+  invokeImpl = async (cmd, args, opts) => {
+    if (cmd === 'write_file_chunk') {
+      const { offset } = JSON.parse(decodeURIComponent(opts.headers['Spore-Chunk']));
+      assert.ok(args instanceof Uint8Array, 'chunk goes over IPC as raw bytes');
+      await new Promise((r) => realSetTimeout(r, offset === 0 ? 30 : 5)); // first write is the slowest
+      log.push(`write ${offset}:${args.byteLength}`);
+    } else if (cmd === 'finalize_download') {
+      log.push('finalize');
+      return '/dl/a.flac';
+    }
+  };
+  const frame = (offset, len) => {
+    const buf = new ArrayBuffer(72 + len);
+    new Uint8Array(buf).set(new TextEncoder().encode('t8'));
+    new DataView(buf).setFloat64(64, offset, true);
+    return buf;
+  };
+  node.handleBinaryChunk(frame(0, 600));
+  node.handleBinaryChunk(frame(600, 400));
+  await node.handleControlMessage('peer', null, { type: 'file_done', transferId: 't8' });
+  invokeImpl = async () => undefined;
+  assert.deepEqual(log, ['write 0:600', 'write 600:400', 'finalize']);
+  assert.deepEqual(events.completed, ['/dl/a.flac']);
+  assert.equal(events.retries.length, 0);
 }
 
 console.log('all retry checks passed');

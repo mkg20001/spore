@@ -15,7 +15,7 @@ nix develop .#e2e -c node e2e/run.mjs --list    # --only a,b · --skip a,b · --
 | boot | both instances start, render and get distinct libp2p identities |
 | radio-libp2p | B joins A's station by invite code and hears A's track (Opus round trip, right frequency); A counts B |
 | chat-lobby | #lobby messages both ways over the Freenet testnet |
-| search-download | A publishes its catalog; B finds a track and downloads it over libp2p, byte for byte |
+| search-download | A publishes its catalog; B finds its tracks and downloads all three at once over libp2p, byte for byte, with no retry |
 | radio-freenet-link | the #lobby "Live radios" listing, the spore:radio: link, now playing and a track change |
 | radio-relay-fallback | B listens through the relay; the relay dies; B keeps hearing A directly |
 | radio-dj-mic | DJ talkover with the mock microphone: B sees DJ ON MIC, the music ducks and comes back |

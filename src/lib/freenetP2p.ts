@@ -532,6 +532,8 @@ interface ActiveDownload {
   paused: boolean;
   cancelled: boolean;
   callbacks: DownloadCallbacks;
+  /** Chunk writes run one at a time in arrival order; `file_done` waits for the last one. */
+  writes: Promise<void>;
 }
 
 export class FreenetP2pNode {
@@ -798,7 +800,7 @@ export class FreenetP2pNode {
           void this.handleControlMessage(remotePeerId, dc, msg);
         } catch {}
       } else if (ev.data instanceof ArrayBuffer) {
-        void this.handleBinaryChunk(ev.data);
+        this.handleBinaryChunk(ev.data);
       }
     };
   }
@@ -820,6 +822,9 @@ export class FreenetP2pNode {
     } else if (msg.type === "file_done" && msg.transferId) {
       const dl = this.activeDownloads.get(msg.transferId);
       if (!dl || dl.cancelled) return;
+      await dl.writes;
+      // A write failed (retry scheduled) or the download was cancelled/replaced meanwhile.
+      if (dl.cancelled || dl.retryTimer || this.activeDownloads.get(msg.transferId) !== dl) return;
       try {
         const finalPath = await invoke<string>("finalize_download", {
           destDir: dl.destDir,
@@ -864,15 +869,16 @@ export class FreenetP2pNode {
           continue;
         }
 
-        const chunkVec = await invoke<number[]>("read_file_chunk", {
-          filePath: track.path,
-          offset,
-          length: CHUNK_SIZE,
-        });
+        const chunkU8 = new Uint8Array(
+          await invoke<ArrayBuffer>("read_file_chunk", {
+            filePath: track.path,
+            offset,
+            length: CHUNK_SIZE,
+          })
+        );
 
-        if (chunkVec.length === 0) break;
+        if (chunkU8.byteLength === 0) break;
 
-        const chunkU8 = new Uint8Array(chunkVec);
         dc.send(encodeChunkFrame(transferId, offset, chunkU8));
         offset += chunkU8.byteLength;
 
@@ -898,17 +904,22 @@ export class FreenetP2pNode {
     }
   }
 
-  private async handleBinaryChunk(buf: ArrayBuffer) {
+  private handleBinaryChunk(buf: ArrayBuffer) {
     const { transferId, offset, chunk } = decodeChunkFrame(buf);
     const dl = this.activeDownloads.get(transferId);
     if (!dl || dl.cancelled) return;
+    dl.writes = dl.writes.then(() => this.writeChunk(dl, offset, chunk));
+  }
 
+  private async writeChunk(dl: ActiveDownload, offset: number, chunk: Uint8Array) {
+    if (dl.cancelled || this.activeDownloads.get(dl.transferId) !== dl) return;
+    const { transferId } = dl;
     try {
-      await invoke("write_file_chunk", {
-        destDir: dl.destDir,
-        filename: relPath(dl.track),
-        offset,
-        data: Array.from(chunk),
+      // Raw body + metadata header: no JSON number[] round trip for the bytes.
+      await invoke("write_file_chunk", chunk, {
+        headers: {
+          "Spore-Chunk": encodeURIComponent(JSON.stringify({ destDir: dl.destDir, filename: relPath(dl.track), offset })),
+        },
       });
 
       dl.receivedBytes = Math.max(dl.receivedBytes, offset + chunk.byteLength);
@@ -1039,6 +1050,7 @@ export class FreenetP2pNode {
       paused: false,
       cancelled: false,
       callbacks,
+      writes: Promise.resolve(),
     };
     this.activeDownloads.set(transferId, dl);
     await this.requestFile(dl);
@@ -1070,6 +1082,7 @@ export class FreenetP2pNode {
     const dl = this.activeDownloads.get(transferId);
     // A retry is already pending (e.g. channel close right after a chunk error): one failure, one retry.
     if (!dl || dl.cancelled || dl.retryTimer) return;
+    console.warn(`[Spore P2P] Download ${transferId} attempt failed: ${err}`);
 
     if (opts.fatal || dl.attempt >= MAX_DOWNLOAD_RETRIES) {
       this.activeDownloads.delete(transferId);
@@ -1113,7 +1126,10 @@ export class FreenetP2pNode {
       }
     }
     if (destDir && filename) {
-      void invoke("cancel_download_part", { destDir, filename }).catch(() => {});
+      // After the in-flight write, or it could recreate the .part we just removed.
+      void (dl?.writes ?? Promise.resolve())
+        .then(() => invoke("cancel_download_part", { destDir, filename }))
+        .catch(() => {});
     }
   }
 }
