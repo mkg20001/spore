@@ -534,8 +534,6 @@ interface ActiveDownload {
   paused: boolean;
   cancelled: boolean;
   callbacks: DownloadCallbacks;
-  /** Chunk writes run one at a time in arrival order; `file_done` waits for the last one. */
-  writes: Promise<void>;
 }
 
 export class FreenetP2pNode {
@@ -1053,7 +1051,6 @@ export class FreenetP2pNode {
       paused: false,
       cancelled: false,
       callbacks,
-      writes: Promise.resolve(),
     };
     this.activeDownloads.set(transferId, dl);
     await this.requestFile(dl);
@@ -1085,7 +1082,6 @@ export class FreenetP2pNode {
     const dl = this.activeDownloads.get(transferId);
     // A retry is already pending (e.g. channel close right after a chunk error): one failure, one retry.
     if (!dl || dl.cancelled || dl.retryTimer) return;
-    console.warn(`[Spore P2P] Download ${transferId} attempt failed: ${err}`);
 
     if (opts.fatal || dl.attempt >= MAX_DOWNLOAD_RETRIES) {
       this.activeDownloads.delete(transferId);
@@ -1130,7 +1126,7 @@ export class FreenetP2pNode {
     }
     if (destDir && filename) {
       // After the in-flight write, or it could recreate the .part we just removed.
-      void (dl?.writes ?? Promise.resolve())
+      void (dl?.writing ?? Promise.resolve())
         .then(() => invoke("cancel_download_part", { destDir, filename }))
         .catch(() => {});
     }

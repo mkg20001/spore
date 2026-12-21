@@ -44,26 +44,6 @@ pub fn default_download_dir() -> Result<String, String> {
     Ok("SporeDownloads".to_string())
 }
 
-/// Decodes `encodeURIComponent` output (`%XX` escapes); anything malformed is kept as is.
-pub fn percent_decode(s: &str) -> Vec<u8> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let hex = |c: u8| (c as char).to_digit(16);
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    out
-}
-
 pub fn read_file_chunk(file_path: &str, offset: u64, length: usize) -> Result<Vec<u8>, String> {
     let mut file = File::open(file_path).map_err(|e| format!("Failed to open file: {}", e))?;
     file.seek(SeekFrom::Start(offset))

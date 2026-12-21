@@ -56,19 +56,14 @@ export default {
     })()`);
     await b.page.eval(`${found}.querySelector("button[title='Download track']").click()`);
     await tab(b, "Transfers");
-    for (const t of tracks) {
-      // The transfer's own row says completed (other parts of the view use the word too).
-      const row = `[...document.querySelectorAll('tr')].find((r) => r.textContent.includes(${JSON.stringify(t.title)}))`;
-      await b.page.waitFor(`(() => { const r = ${row}; return !!r && [...r.querySelectorAll('span')].some((s) => s.textContent.trim() === 'completed'); })()`, {
-        timeoutMs: 120_000,
-        what: `the download of "${t.title}" to complete`,
-      }).catch(async (e) => {
-        throw new Error(`${e.message}; the transfer row says: ${await b.page.eval(`${row}?.innerText ?? 'no row'`)}`);
-      });
-    }
-    const secs = (Date.now() - started) / 1000;
-    const total = tracks.reduce((n, t) => n + t.size, 0);
-    console.log(`  downloaded ${tracks.length} tracks, ${(total / 1e6).toFixed(1)} MB in ${secs.toFixed(1)}s (${(total / 1e6 / secs).toFixed(2)} MB/s)`);
+    // The transfer's own row says completed (other parts of the view use the word too).
+    const row = `[...document.querySelectorAll('tr')].find((r) => r.textContent.includes(${JSON.stringify(wanted.title)}))`;
+    await b.page.waitFor(`(() => { const r = ${row}; return !!r && [...r.querySelectorAll('span')].some((s) => s.textContent.trim() === 'completed'); })()`, {
+      timeoutMs: 120_000,
+      what: "the download to complete",
+    }).catch(async (e) => {
+      throw new Error(`${e.message}; the transfer row says: ${await b.page.eval(`${row}?.innerText ?? 'no row'`)}`);
+    });
     b.shot("transfers");
 
     const saved = fs.readdirSync(b.downloads, { recursive: true }).map(String).find((f) => path.basename(f) === path.basename(wanted.path));

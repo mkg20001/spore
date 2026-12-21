@@ -93,20 +93,23 @@ fn get_default_download_dir() -> Result<String, String> {
     default_download_dir()
 }
 
-/// Raw bytes back to the page (an ArrayBuffer), not a JSON number array.
+// Async on the blocking pool: a sync command runs on the main (UI) thread, once per 32 KB chunk.
 #[tauri::command]
-fn read_file_chunk(file_path: String, offset: u64, length: usize) -> Result<tauri::ipc::Response, String> {
+async fn read_file_chunk(file_path: String, offset: u64, length: usize) -> Result<tauri::ipc::Response, String> {
     // Raw bytes (an ArrayBuffer in the page): a Vec<u8> would go as a JSON array of numbers.
-    read_chunk_impl(&file_path, offset, length).map(tauri::ipc::Response::new)
+    blocking(move || read_chunk_impl(&file_path, offset, length))
+        .await
+        .map(tauri::ipc::Response::new)
 }
 
 #[tauri::command]
-fn write_file_chunk(request: tauri::ipc::Request<'_>) -> Result<String, String> {
+async fn write_file_chunk(request: tauri::ipc::Request<'_>) -> Result<String, String> {
     let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
         return Err("write_file_chunk takes a binary body".into());
     };
     let (to, data) = split_chunk_request(body)?;
-    write_chunk_impl(&to.dest_dir, &to.filename, to.offset, data)
+    let data = data.to_vec();
+    blocking(move || write_chunk_impl(&to.dest_dir, &to.filename, to.offset, &data)).await
 }
 
 #[tauri::command]

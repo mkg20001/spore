@@ -8,9 +8,10 @@ const realSetTimeout = globalThis.setTimeout;
 
 const invokes = [];
 let invokeImpl = async () => undefined;
+// rtc.ts reads the backend choice from localStorage at import time.
 const store = new Map();
 globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
-globalThis.window = { __TAURI_INTERNALS__: { invoke: (cmd, args, opts) => { invokes.push(cmd); return invokeImpl(cmd, args, opts); } } };
+globalThis.window = { __TAURI_INTERNALS__: { invoke: (cmd, args) => { invokes.push(cmd); return invokeImpl(cmd, args); } } };
 
 const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom', logLevel: 'error' });
 const { FreenetP2pNode, MAX_DOWNLOAD_RETRIES } = await vite.ssrLoadModule('/src/lib/freenetP2p.ts');
@@ -119,35 +120,24 @@ function setup({ connectFailures = 0 } = {}) {
   assert.equal(sent[0].offset, 650);
 }
 
-// 8. file_done arrives while chunk writes are still in flight: writes land in order, finalize only after the last.
+// 8. Cancel while a chunk write is in flight: the .part is removed only after that write, so it can't come back.
 {
-  const { node, events, callbacks } = setup();
+  const { node, callbacks } = setup();
   await node.startDownload('t8', 'peer', track, '/dl', callbacks);
   const log = [];
-  invokeImpl = async (cmd, args, opts) => {
-    if (cmd === 'write_file_chunk') {
-      const { offset } = JSON.parse(decodeURIComponent(opts.headers['Spore-Chunk']));
-      assert.ok(args instanceof Uint8Array, 'chunk goes over IPC as raw bytes');
-      await new Promise((r) => realSetTimeout(r, offset === 0 ? 30 : 5)); // first write is the slowest
-      log.push(`write ${offset}:${args.byteLength}`);
-    } else if (cmd === 'finalize_download') {
-      log.push('finalize');
-      return '/dl/a.flac';
-    }
+  invokeImpl = async (cmd) => {
+    if (cmd === 'write_file_chunk') await new Promise((r) => realSetTimeout(r, 30));
+    log.push(cmd);
   };
-  const frame = (offset, len) => {
-    const buf = new ArrayBuffer(72 + len);
-    new Uint8Array(buf).set(new TextEncoder().encode('t8'));
-    new DataView(buf).setFloat64(64, offset, true);
-    return buf;
-  };
-  node.handleBinaryChunk(frame(0, 600));
-  node.handleBinaryChunk(frame(600, 400));
-  await node.handleControlMessage('peer', null, { type: 'file_done', transferId: 't8' });
+  const frame = new ArrayBuffer(72 + 100);
+  new Uint8Array(frame).set(new TextEncoder().encode('t8'));
+  const written = node.handleBinaryChunk(frame);
+  await new Promise((r) => realSetTimeout(r, 5)); // the write is now on its way to disk
+  node.cancelDownload('t8', undefined, '/dl', 'a.flac');
+  await written;
+  await until(() => log.length === 2);
   invokeImpl = async () => undefined;
-  assert.deepEqual(log, ['write 0:600', 'write 600:400', 'finalize']);
-  assert.deepEqual(events.completed, ['/dl/a.flac']);
-  assert.equal(events.retries.length, 0);
+  assert.deepEqual(log, ['write_file_chunk', 'cancel_download_part']);
 }
 
 console.log('all retry checks passed');
